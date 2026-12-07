@@ -14,7 +14,6 @@ app.set("trust proxy", 1);
 
 app.use(express.json({ limit: "15mb" }));
 app.use(express.urlencoded({ extended: true, limit: "15mb" }));
-
 app.use(express.static(path.join(__dirname, "public")));
 
 const client = new MongoClient(process.env.MONGODB_URI);
@@ -23,11 +22,9 @@ let db;
 let users;
 let securityLogs;
 
-// LOGIN SECURITY
 const LOCK_LIMIT = 3;
 const LOCK_TIME = 3 * 60 * 1000;
 
-// General login rate limit
 const loginLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
     limit: 30,
@@ -39,7 +36,7 @@ const loginLimiter = rateLimit({
     }
 });
 
-// Health check
+// HEALTH CHECK
 app.get("/health", (req, res) => {
     res.json({
         success: true,
@@ -48,7 +45,7 @@ app.get("/health", (req, res) => {
     });
 });
 
-// Safe user response
+// SAFE USER RESPONSE
 function safeUser(user) {
     return {
         id: user._id.toString(),
@@ -60,7 +57,7 @@ function safeUser(user) {
     };
 }
 
-// GET IDENTIFIER
+// IDENTIFIER
 function getIdentifier(user, fallback = "") {
     return (
         user?.gmail ||
@@ -70,19 +67,22 @@ function getIdentifier(user, fallback = "") {
     );
 }
 
-// CHECK ACCOUNT ACTIVE
+// STRICT ACCOUNT STATUS CHECK
 function isAccountActive(user) {
-    // Admin panel blocked status
-    if (user.blocked === true) {
+    if (!user) return false;
+
+    const blocked = String(user.blocked).trim().toLowerCase();
+
+    const status = String(user.status || "")
+        .trim()
+        .toUpperCase();
+
+    if (blocked === "true") {
         return false;
     }
 
-    // If status field exists, it must be ACTIVE
-    if (
-        user.status !== undefined &&
-        user.status !== null &&
-        String(user.status).trim().toUpperCase() !== "ACTIVE"
-    ) {
+    // Status must be exactly ACTIVE
+    if (status !== "ACTIVE") {
         return false;
     }
 
@@ -103,7 +103,7 @@ async function logSecurity(data = {}) {
             gmail: data.gmail || "",
             number: data.number || "",
             name: data.name || "",
-            userId: data.userId || "",
+            userId: String(data.userId || ""),
             ip: data.ip || "",
             userAgent: data.userAgent || "",
             message: data.message || "",
@@ -131,7 +131,6 @@ app.post("/api/register", async (req, res) => {
             robotVerified
         } = req.body;
 
-        // Robot checkbox verification
         if (robotVerified !== true) {
             return res.status(400).json({
                 success: false,
@@ -169,7 +168,7 @@ app.post("/api/register", async (req, res) => {
         if (existing) {
             await logSecurity({
                 event: "REGISTER_FAILED_DUPLICATE",
-                identifier: cleanGmail || cleanNumber,
+                identifier: cleanGmail,
                 gmail: cleanGmail,
                 number: cleanNumber,
                 name: String(name).trim(),
@@ -210,7 +209,7 @@ app.post("/api/register", async (req, res) => {
             gmail: newUser.gmail,
             number: newUser.number,
             name: newUser.name,
-            userId: result.insertedId.toString(),
+            userId: result.insertedId,
             ip: req.ip,
             userAgent: req.get("user-agent") || "",
             message: "New user registered"
@@ -228,7 +227,7 @@ app.post("/api/register", async (req, res) => {
     } catch (error) {
         console.error("Register error:", error);
 
-        res.status(500).json({
+        return res.status(500).json({
             success: false,
             message: "Registration failed."
         });
@@ -247,7 +246,6 @@ app.post("/api/login", loginLimiter, async (req, res) => {
             robotVerified
         } = req.body;
 
-        // Robot checkbox verification
         if (robotVerified !== true) {
             return res.status(400).json({
                 success: false,
@@ -298,8 +296,7 @@ app.post("/api/login", loginLimiter, async (req, res) => {
             });
         }
 
-        // ACCOUNT ACTIVE CHECK
-        // Blocked or non-active accounts cannot log in.
+        // FIRST ACCOUNT STATUS CHECK
         if (!isAccountActive(user)) {
             await logSecurity({
                 event: "LOGIN_BLOCKED_INACTIVE_ACCOUNT",
@@ -307,10 +304,10 @@ app.post("/api/login", loginLimiter, async (req, res) => {
                 gmail: user.gmail || "",
                 number: user.number || "",
                 name: user.name || "",
-                userId: user._id.toString(),
+                userId: user._id,
                 ip,
                 userAgent,
-                message: "Login denied because account is not active"
+                message: "Login denied: account is blocked or inactive"
             });
 
             return res.status(403).json({
@@ -321,10 +318,9 @@ app.post("/api/login", loginLimiter, async (req, res) => {
 
         // ACCOUNT LOCK CHECK
         if (user.lockUntil && new Date(user.lockUntil) > new Date()) {
-            const remainingMs =
-                new Date(user.lockUntil).getTime() - Date.now();
-
-            const remainingSeconds = Math.ceil(remainingMs / 1000);
+            const remainingSeconds = Math.ceil(
+                (new Date(user.lockUntil).getTime() - Date.now()) / 1000
+            );
 
             await logSecurity({
                 event: "LOGIN_BLOCKED_ACCOUNT_LOCKED",
@@ -332,7 +328,7 @@ app.post("/api/login", loginLimiter, async (req, res) => {
                 gmail: user.gmail || "",
                 number: user.number || "",
                 name: user.name || "",
-                userId: user._id.toString(),
+                userId: user._id,
                 ip,
                 userAgent,
                 message: "Login attempted while account was locked"
@@ -376,7 +372,7 @@ app.post("/api/login", loginLimiter, async (req, res) => {
                 gmail: user.gmail || "",
                 number: user.number || "",
                 name: user.name || "",
-                userId: user._id.toString(),
+                userId: user._id,
                 ip,
                 userAgent,
                 attempts,
@@ -391,7 +387,7 @@ app.post("/api/login", loginLimiter, async (req, res) => {
                     gmail: user.gmail || "",
                     number: user.number || "",
                     name: user.name || "",
-                    userId: user._id.toString(),
+                    userId: user._id,
                     ip,
                     userAgent,
                     locked: true,
@@ -413,9 +409,14 @@ app.post("/api/login", loginLimiter, async (req, res) => {
             });
         }
 
-        // SUCCESSFUL LOGIN: RESET FAILURES
-        await users.updateOne(
-            { _id: user._id },
+        // FINAL ATOMIC ACCOUNT STATUS CHECK
+        // Admin block করলে এই update সফল হবে না।
+        const finalCheck = await users.updateOne(
+            {
+                _id: user._id,
+                status: "ACTIVE",
+                blocked: { $ne: true }
+            },
             {
                 $set: {
                     failedAttempts: 0,
@@ -425,14 +426,37 @@ app.post("/api/login", loginLimiter, async (req, res) => {
             }
         );
 
-        // LOGIN SUCCESS LOG
+        if (finalCheck.modifiedCount !== 1) {
+            const latestUser = await users.findOne({
+                _id: user._id
+            });
+
+            await logSecurity({
+                event: "LOGIN_BLOCKED_INACTIVE_ACCOUNT",
+                identifier: getIdentifier(latestUser, loginValue),
+                gmail: latestUser?.gmail || user.gmail || "",
+                number: latestUser?.number || user.number || "",
+                name: latestUser?.name || user.name || "",
+                userId: user._id,
+                ip,
+                userAgent,
+                message: "Final account status verification failed"
+            });
+
+            return res.status(403).json({
+                success: false,
+                message: "Your account is inactive or blocked. Please contact admin."
+            });
+        }
+
+        // SUCCESS LOG
         await logSecurity({
             event: "LOGIN_SUCCESS",
             identifier: getIdentifier(user, loginValue),
             gmail: user.gmail || "",
             number: user.number || "",
             name: user.name || "",
-            userId: user._id.toString(),
+            userId: user._id,
             ip,
             userAgent,
             message: "User login successful"
@@ -447,7 +471,7 @@ app.post("/api/login", loginLimiter, async (req, res) => {
     } catch (error) {
         console.error("Login error:", error);
 
-        res.status(500).json({
+        return res.status(500).json({
             success: false,
             message: "Login failed. Please try again."
         });
@@ -459,7 +483,7 @@ app.get(/.*/, (req, res) => {
     res.sendFile(path.join(__dirname, "public", "index.html"));
 });
 
-// START SERVER AFTER MONGODB CONNECTION
+// START SERVER
 async function startServer() {
     try {
         if (!process.env.MONGODB_URI) {
