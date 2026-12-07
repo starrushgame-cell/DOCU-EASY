@@ -67,24 +67,21 @@ function getIdentifier(user, fallback = "") {
     );
 }
 
-// STRICT ACCOUNT STATUS CHECK
+// ACCOUNT STATUS CHECK
 function isAccountActive(user) {
     if (!user) return false;
 
-    const blocked = String(user.blocked).trim().toLowerCase();
+    const blocked = String(user.blocked)
+        .trim()
+        .toLowerCase();
 
     const status = String(user.status || "")
         .trim()
         .toUpperCase();
 
-    if (blocked === "true") {
-        return false;
-    }
+    if (blocked === "true") return false;
 
-    // Status must be exactly ACTIVE
-    if (status !== "ACTIVE") {
-        return false;
-    }
+    if (status !== "ACTIVE") return false;
 
     return true;
 }
@@ -115,6 +112,44 @@ async function logSecurity(data = {}) {
     } catch (error) {
         console.error("Security log error:", error.message);
     }
+}
+
+// SAFE INDEX CREATION
+// Existing index-এর নাম আলাদা হলেও একই key থাকলে
+// সেটি আবার তৈরি করবে না।
+async function ensureIndex(collection, keys, options = {}) {
+    const indexes = await collection.indexes();
+
+    const requestedKeys = Object.entries(keys);
+
+    const existing = indexes.find(index => {
+        const existingKeys = Object.entries(index.key || {});
+
+        return (
+            existingKeys.length === requestedKeys.length &&
+            requestedKeys.every(([key, value], indexPosition) => {
+                return (
+                    existingKeys[indexPosition][0] === key &&
+                    existingKeys[indexPosition][1] === value
+                );
+            })
+        );
+    });
+
+    if (existing) {
+        if (options.unique === true && existing.unique !== true) {
+            throw new Error(
+                `Existing index ${existing.name} is not unique.`
+            );
+        }
+
+        console.log("Index already exists:", existing.name);
+        return;
+    }
+
+    await collection.createIndex(keys, options);
+
+    console.log("Index created:", keys);
 }
 
 // REGISTER
@@ -225,6 +260,13 @@ app.post("/api/register", async (req, res) => {
         });
 
     } catch (error) {
+        if (error.code === 11000) {
+            return res.status(409).json({
+                success: false,
+                message: "Number or Gmail already registered."
+            });
+        }
+
         console.error("Register error:", error);
 
         return res.status(500).json({
@@ -410,14 +452,16 @@ app.post("/api/login", loginLimiter, async (req, res) => {
         }
 
         // FINAL ATOMIC ACCOUNT STATUS CHECK
-        // Admin block করলে এই update সফল হবে না।
-        // FINAL ATOMIC ACCOUNT STATUS CHECK
+        // Admin একই সময়ে Block করলেও login আটকাবে।
 
         const finalCheck = await users.updateOne(
             {
                 _id: user._id,
                 status: "ACTIVE",
-                blocked: { $nin: [true, "true"] }
+                $nor: [
+                    { blocked: true },
+                    { blocked: { $regex: /^true$/i } }
+                ]
             },
             {
                 $set: {
@@ -501,17 +545,21 @@ async function startServer() {
         users = db.collection("users");
         securityLogs = db.collection("security_logs");
 
-        await users.createIndex(
+        // CREATE OR REUSE INDEXES
+        await ensureIndex(
+            users,
             { gmail: 1 },
             { unique: true }
         );
 
-        await users.createIndex(
+        await ensureIndex(
+            users,
             { number: 1 },
             { unique: true }
         );
 
-        await securityLogs.createIndex(
+        await ensureIndex(
+            securityLogs,
             { createdAt: -1 }
         );
 
