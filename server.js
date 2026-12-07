@@ -1,3 +1,4 @@
+
 const express = require("express");
 const path = require("path");
 const bcrypt = require("bcryptjs");
@@ -59,13 +60,58 @@ function safeUser(user) {
     };
 }
 
-// Security log
-async function logSecurity(data) {
+// GET IDENTIFIER
+function getIdentifier(user, fallback = "") {
+    return (
+        user?.gmail ||
+        user?.number ||
+        fallback ||
+        "Unknown"
+    );
+}
+
+// CHECK ACCOUNT ACTIVE
+function isAccountActive(user) {
+    // Admin panel blocked status
+    if (user.blocked === true) {
+        return false;
+    }
+
+    // If status field exists, it must be ACTIVE
+    if (
+        user.status !== undefined &&
+        user.status !== null &&
+        String(user.status).trim().toUpperCase() !== "ACTIVE"
+    ) {
+        return false;
+    }
+
+    return true;
+}
+
+// SECURITY LOG
+async function logSecurity(data = {}) {
     try {
+        if (!securityLogs) {
+            console.error("Security logs collection is not ready.");
+            return;
+        }
+
         await securityLogs.insertOne({
-            ...data,
+            event: data.event || "UNKNOWN",
+            identifier: data.identifier || "Unknown",
+            gmail: data.gmail || "",
+            number: data.number || "",
+            name: data.name || "",
+            userId: data.userId || "",
+            ip: data.ip || "",
+            userAgent: data.userAgent || "",
+            message: data.message || "",
+            attempts: data.attempts ?? null,
+            locked: data.locked ?? false,
             createdAt: new Date()
         });
+
     } catch (error) {
         console.error("Security log error:", error.message);
     }
@@ -121,6 +167,17 @@ app.post("/api/register", async (req, res) => {
         });
 
         if (existing) {
+            await logSecurity({
+                event: "REGISTER_FAILED_DUPLICATE",
+                identifier: cleanGmail || cleanNumber,
+                gmail: cleanGmail,
+                number: cleanNumber,
+                name: String(name).trim(),
+                ip: req.ip,
+                userAgent: req.get("user-agent") || "",
+                message: "Number or Gmail already registered"
+            });
+
             return res.status(409).json({
                 success: false,
                 message: "Number or Gmail already registered."
@@ -138,6 +195,8 @@ app.post("/api/register", async (req, res) => {
             gmail: cleanGmail,
             password: hashedPassword,
             photo: finalPhoto,
+            blocked: false,
+            status: "ACTIVE",
             failedAttempts: 0,
             lockUntil: null,
             createdAt: new Date()
@@ -147,9 +206,14 @@ app.post("/api/register", async (req, res) => {
 
         await logSecurity({
             event: "REGISTER_SUCCESS",
+            identifier: getIdentifier(newUser),
+            gmail: newUser.gmail,
+            number: newUser.number,
+            name: newUser.name,
             userId: result.insertedId.toString(),
             ip: req.ip,
-            userAgent: req.get("user-agent") || ""
+            userAgent: req.get("user-agent") || "",
+            message: "New user registered"
         });
 
         return res.status(201).json({
@@ -216,12 +280,16 @@ app.post("/api/login", loginLimiter, async (req, res) => {
         const ip = req.ip;
         const userAgent = req.get("user-agent") || "";
 
+        // UNKNOWN ACCOUNT
         if (!user) {
             await logSecurity({
                 event: "LOGIN_FAILED_UNKNOWN_ACCOUNT",
                 identifier: loginValue,
+                gmail: loginValue.includes("@") ? normalized : "",
+                number: loginValue.includes("@") ? "" : loginValue,
                 ip,
-                userAgent
+                userAgent,
+                message: "Login attempted with unknown account"
             });
 
             return res.status(401).json({
@@ -230,12 +298,45 @@ app.post("/api/login", loginLimiter, async (req, res) => {
             });
         }
 
-        // Account lock check
+        // ACCOUNT ACTIVE CHECK
+        // Blocked or non-active accounts cannot log in.
+        if (!isAccountActive(user)) {
+            await logSecurity({
+                event: "LOGIN_BLOCKED_INACTIVE_ACCOUNT",
+                identifier: getIdentifier(user, loginValue),
+                gmail: user.gmail || "",
+                number: user.number || "",
+                name: user.name || "",
+                userId: user._id.toString(),
+                ip,
+                userAgent,
+                message: "Login denied because account is not active"
+            });
+
+            return res.status(403).json({
+                success: false,
+                message: "Your account is inactive or blocked. Please contact admin."
+            });
+        }
+
+        // ACCOUNT LOCK CHECK
         if (user.lockUntil && new Date(user.lockUntil) > new Date()) {
             const remainingMs =
                 new Date(user.lockUntil).getTime() - Date.now();
 
             const remainingSeconds = Math.ceil(remainingMs / 1000);
+
+            await logSecurity({
+                event: "LOGIN_BLOCKED_ACCOUNT_LOCKED",
+                identifier: getIdentifier(user, loginValue),
+                gmail: user.gmail || "",
+                number: user.number || "",
+                name: user.name || "",
+                userId: user._id.toString(),
+                ip,
+                userAgent,
+                message: "Login attempted while account was locked"
+            });
 
             return res.status(423).json({
                 success: false,
@@ -245,7 +346,7 @@ app.post("/api/login", loginLimiter, async (req, res) => {
             });
         }
 
-        // Verify password
+        // VERIFY PASSWORD
         const validPassword = await bcrypt.compare(
             String(loginPassword),
             user.password
@@ -253,7 +354,6 @@ app.post("/api/login", loginLimiter, async (req, res) => {
 
         if (!validPassword) {
             const attempts = (user.failedAttempts || 0) + 1;
-
             const isLocked = attempts >= LOCK_LIMIT;
 
             const update = isLocked
@@ -272,14 +372,32 @@ app.post("/api/login", loginLimiter, async (req, res) => {
 
             await logSecurity({
                 event: "LOGIN_FAILED",
+                identifier: getIdentifier(user, loginValue),
+                gmail: user.gmail || "",
+                number: user.number || "",
+                name: user.name || "",
                 userId: user._id.toString(),
                 ip,
                 userAgent,
                 attempts,
-                locked: isLocked
+                locked: isLocked,
+                message: "Incorrect password"
             });
 
             if (isLocked) {
+                await logSecurity({
+                    event: "ACCOUNT_LOCKED",
+                    identifier: getIdentifier(user, loginValue),
+                    gmail: user.gmail || "",
+                    number: user.number || "",
+                    name: user.name || "",
+                    userId: user._id.toString(),
+                    ip,
+                    userAgent,
+                    locked: true,
+                    message: "Account locked after 3 incorrect passwords"
+                });
+
                 return res.status(423).json({
                     success: false,
                     message: "3 wrong passwords. Account locked for 3 minutes.",
@@ -295,7 +413,7 @@ app.post("/api/login", loginLimiter, async (req, res) => {
             });
         }
 
-        // Successful login: reset failures
+        // SUCCESSFUL LOGIN: RESET FAILURES
         await users.updateOne(
             { _id: user._id },
             {
@@ -307,11 +425,17 @@ app.post("/api/login", loginLimiter, async (req, res) => {
             }
         );
 
+        // LOGIN SUCCESS LOG
         await logSecurity({
             event: "LOGIN_SUCCESS",
+            identifier: getIdentifier(user, loginValue),
+            gmail: user.gmail || "",
+            number: user.number || "",
+            name: user.name || "",
             userId: user._id.toString(),
             ip,
-            userAgent
+            userAgent,
+            message: "User login successful"
         });
 
         return res.json({
@@ -330,12 +454,12 @@ app.post("/api/login", loginLimiter, async (req, res) => {
     }
 });
 
-// Frontend fallback
+// FRONTEND FALLBACK
 app.get(/.*/, (req, res) => {
     res.sendFile(path.join(__dirname, "public", "index.html"));
 });
 
-// Start server after MongoDB connection
+// START SERVER AFTER MONGODB CONNECTION
 async function startServer() {
     try {
         if (!process.env.MONGODB_URI) {
@@ -347,6 +471,7 @@ async function startServer() {
         await client.connect();
 
         db = client.db(dbName);
+
         users = db.collection("users");
         securityLogs = db.collection("security_logs");
 
@@ -360,10 +485,17 @@ async function startServer() {
             { unique: true, name: "unique_number" }
         );
 
+        await securityLogs.createIndex(
+            { createdAt: -1 },
+            { name: "security_logs_createdAt" }
+        );
+
         console.log("MongoDB connected:", dbName);
 
         app.listen(PORT, () => {
-            console.log(`DOCU EASY USER SERVER running on port ${PORT}`);
+            console.log(
+                `DOCU EASY USER SERVER running on port ${PORT}`
+            );
         });
 
     } catch (error) {
