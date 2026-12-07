@@ -411,11 +411,13 @@ app.post("/api/login", loginLimiter, async (req, res) => {
 
         // FINAL ATOMIC ACCOUNT STATUS CHECK
         // Admin block করলে এই update সফল হবে না।
+        // FINAL ATOMIC ACCOUNT STATUS CHECK
+
         const finalCheck = await users.updateOne(
             {
                 _id: user._id,
                 status: "ACTIVE",
-                blocked: { $ne: true }
+                blocked: { $nin: [true, "true"] }
             },
             {
                 $set: {
@@ -426,7 +428,7 @@ app.post("/api/login", loginLimiter, async (req, res) => {
             }
         );
 
-        if (finalCheck.modifiedCount !== 1) {
+        if (finalCheck.matchedCount !== 1) {
             const latestUser = await users.findOne({
                 _id: user._id
             });
@@ -501,17 +503,16 @@ async function startServer() {
 
         await users.createIndex(
             { gmail: 1 },
-            { unique: true, name: "unique_gmail" }
+            { unique: true }
         );
 
         await users.createIndex(
             { number: 1 },
-            { unique: true, name: "unique_number" }
+            { unique: true }
         );
 
         await securityLogs.createIndex(
-            { createdAt: -1 },
-            { name: "security_logs_createdAt" }
+            { createdAt: -1 }
         );
 
         console.log("MongoDB connected:", dbName);
