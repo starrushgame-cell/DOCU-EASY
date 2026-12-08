@@ -37,6 +37,48 @@ const loginLimiter = rateLimit({
     }
 });
 
+// GOOGLE reCAPTCHA VERIFICATION
+async function verifyCaptcha(token, ip) {
+    const secret = process.env.RECAPTCHA_SECRET_KEY;
+
+    if (!secret || !token) {
+        return false;
+    }
+
+    try {
+        const response = await fetch(
+            "https://www.google.com/recaptcha/api/siteverify",
+            {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/x-www-form-urlencoded"
+                },
+                body: new URLSearchParams({
+                    secret: secret,
+                    response: token,
+                    remoteip: ip
+                })
+            }
+        );
+
+        if (!response.ok) {
+            return false;
+        }
+
+        const result = await response.json();
+
+        return result.success === true;
+
+    } catch (error) {
+        console.error(
+            "CAPTCHA verification error:",
+            error.message
+        );
+
+        return false;
+    }
+}
+
 // HEALTH CHECK
 app.get("/health", (req, res) => {
     res.json({
@@ -163,13 +205,19 @@ app.post("/api/register", async (req, res) => {
             Password,
             photo,
             Photo,
-            robotVerified
+            captchaToken
         } = req.body;
 
-        if (robotVerified !== true) {
+        // GOOGLE CAPTCHA CHECK
+        const captchaValid = await verifyCaptcha(
+            captchaToken,
+            req.ip
+        );
+
+        if (!captchaValid) {
             return res.status(400).json({
                 success: false,
-                message: "Please verify I am not a robot."
+                message: "CAPTCHA verification failed. Please try again."
             });
         }
 
@@ -285,13 +333,19 @@ app.post("/api/login", loginLimiter, async (req, res) => {
             gmail,
             password,
             Password,
-            robotVerified
+            captchaToken
         } = req.body;
 
-        if (robotVerified !== true) {
+        // GOOGLE CAPTCHA CHECK
+        const captchaValid = await verifyCaptcha(
+            captchaToken,
+            req.ip
+        );
+
+        if (!captchaValid) {
             return res.status(400).json({
                 success: false,
-                message: "Please verify I am not a robot."
+                message: "CAPTCHA verification failed. Please try again."
             });
         }
 
@@ -338,10 +392,8 @@ app.post("/api/login", loginLimiter, async (req, res) => {
             });
         }
 
-        // =========================================
         // ADMIN REGISTRATION AUTO ACTIVATION
         // 24 HOURS COMPLETE হলে ACTIVE হবে
-        // =========================================
 
         if (user.status === "REGISTERED_ADMIN") {
 
@@ -351,7 +403,6 @@ app.post("/api/login", loginLimiter, async (req, res) => {
 
             const currentTime = Date.now();
 
-            // Registration time invalid হলে activate হবে না
             if (!Number.isFinite(registeredTime)) {
                 await logSecurity({
                     event: "ADMIN_REGISTERED_INVALID_DATE",
@@ -373,7 +424,6 @@ app.post("/api/login", loginLimiter, async (req, res) => {
 
             const elapsedTime = currentTime - registeredTime;
 
-            // 24 ঘণ্টা পূর্ণ হয়নি
             if (elapsedTime < ADMIN_REGISTRATION_WAIT) {
 
                 const remainingMilliseconds =
@@ -403,7 +453,7 @@ app.post("/api/login", loginLimiter, async (req, res) => {
                 });
             }
 
-            // 24 ঘণ্টা পূর্ণ হলে MongoDB-তে ACTIVE
+            // 24 HOURS COMPLETE: ACTIVATE ACCOUNT
             const activationResult = await users.updateOne(
                 {
                     _id: user._id,
@@ -419,7 +469,6 @@ app.post("/api/login", loginLimiter, async (req, res) => {
                 }
             );
 
-            // Latest user আবার MongoDB থেকে নেওয়া
             user = await users.findOne({
                 _id: user._id
             });
@@ -637,6 +686,10 @@ async function startServer() {
     try {
         if (!process.env.MONGODB_URI) {
             throw new Error("MONGODB_URI is missing.");
+        }
+
+        if (!process.env.RECAPTCHA_SECRET_KEY) {
+            throw new Error("RECAPTCHA_SECRET_KEY is missing.");
         }
 
         const dbName = process.env.DB_NAME || "docu_easy";
