@@ -1,4 +1,3 @@
-
 const express = require("express");
 const path = require("path");
 const bcrypt = require("bcryptjs");
@@ -24,7 +23,9 @@ let securityLogs;
 
 const LOCK_LIMIT = 3;
 const LOCK_TIME = 3 * 60 * 1000;
+const ADMIN_REGISTRATION_WAIT = 24 * 60 * 60 * 1000;
 
+// LOGIN RATE LIMIT
 const loginLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
     limit: 30,
@@ -115,8 +116,6 @@ async function logSecurity(data = {}) {
 }
 
 // SAFE INDEX CREATION
-// Existing index-এর নাম আলাদা হলেও একই key থাকলে
-// সেটি আবার তৈরি করবে না।
 async function ensureIndex(collection, keys, options = {}) {
     const indexes = await collection.indexes();
 
@@ -153,6 +152,7 @@ async function ensureIndex(collection, keys, options = {}) {
 }
 
 // REGISTER
+// Normal registration আগের মতো ACTIVE থাকবে।
 app.post("/api/register", async (req, res) => {
     try {
         const {
@@ -310,7 +310,7 @@ app.post("/api/login", loginLimiter, async (req, res) => {
 
         const normalized = loginValue.toLowerCase();
 
-        const user = await users.findOne({
+        let user = await users.findOne({
             $or: [
                 { number: loginValue },
                 { gmail: normalized }
@@ -335,6 +335,109 @@ app.post("/api/login", loginLimiter, async (req, res) => {
             return res.status(401).json({
                 success: false,
                 message: "Invalid login details."
+            });
+        }
+
+        // =========================================
+        // ADMIN REGISTRATION AUTO ACTIVATION
+        // 24 HOURS COMPLETE হলে ACTIVE হবে
+        // =========================================
+
+        if (user.status === "REGISTERED_ADMIN") {
+
+            const registeredTime = new Date(
+                user.registeredAdminAt
+            ).getTime();
+
+            const currentTime = Date.now();
+
+            // Registration time invalid হলে activate হবে না
+            if (!Number.isFinite(registeredTime)) {
+                await logSecurity({
+                    event: "ADMIN_REGISTERED_INVALID_DATE",
+                    identifier: getIdentifier(user, loginValue),
+                    gmail: user.gmail || "",
+                    number: user.number || "",
+                    name: user.name || "",
+                    userId: user._id,
+                    ip,
+                    userAgent,
+                    message: "Admin registration date is invalid"
+                });
+
+                return res.status(403).json({
+                    success: false,
+                    message: "Account registration time is invalid. Please contact admin."
+                });
+            }
+
+            const elapsedTime = currentTime - registeredTime;
+
+            // 24 ঘণ্টা পূর্ণ হয়নি
+            if (elapsedTime < ADMIN_REGISTRATION_WAIT) {
+
+                const remainingMilliseconds =
+                    ADMIN_REGISTRATION_WAIT - elapsedTime;
+
+                const remainingHours = Math.ceil(
+                    remainingMilliseconds / (60 * 60 * 1000)
+                );
+
+                await logSecurity({
+                    event: "ADMIN_REGISTERED_WAITING",
+                    identifier: getIdentifier(user, loginValue),
+                    gmail: user.gmail || "",
+                    number: user.number || "",
+                    name: user.name || "",
+                    userId: user._id,
+                    ip,
+                    userAgent,
+                    message: "Admin registered account is waiting for 24 hours activation"
+                });
+
+                return res.status(403).json({
+                    success: false,
+                    message: "Your account is waiting for activation. Please try again after 24 hours.",
+                    status: "REGISTERED_ADMIN",
+                    remainingHours
+                });
+            }
+
+            // 24 ঘণ্টা পূর্ণ হলে MongoDB-তে ACTIVE
+            const activationResult = await users.updateOne(
+                {
+                    _id: user._id,
+                    status: "REGISTERED_ADMIN",
+                    registeredAdminAt: user.registeredAdminAt,
+                    blocked: { $nin: [true, "true", "TRUE"] }
+                },
+                {
+                    $set: {
+                        status: "ACTIVE",
+                        activatedAt: new Date()
+                    }
+                }
+            );
+
+            // Latest user আবার MongoDB থেকে নেওয়া
+            user = await users.findOne({
+                _id: user._id
+            });
+
+            await logSecurity({
+                event: activationResult.modifiedCount === 1
+                    ? "ADMIN_REGISTERED_AUTO_ACTIVATED"
+                    : "ADMIN_REGISTERED_ACTIVATION_CHECK",
+                identifier: getIdentifier(user, loginValue),
+                gmail: user?.gmail || "",
+                number: user?.number || "",
+                name: user?.name || "",
+                userId: user?._id,
+                ip,
+                userAgent,
+                message: activationResult.modifiedCount === 1
+                    ? "Admin registered account automatically activated after 24 hours"
+                    : "Account activation rechecked"
             });
         }
 
