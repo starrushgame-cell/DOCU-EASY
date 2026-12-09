@@ -25,6 +25,9 @@ const LOCK_LIMIT = 3;
 const LOCK_TIME = 3 * 60 * 1000;
 const ADMIN_REGISTRATION_WAIT = 24 * 60 * 60 * 1000;
 
+const ANDROID_PACKAGE_NAME = "com.example.docueasy";
+const ANDROID_LOGIN_ACTION = "login";
+
 // LOGIN RATE LIMIT
 const loginLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
@@ -37,7 +40,7 @@ const loginLimiter = rateLimit({
     }
 });
 
-// GOOGLE reCAPTCHA VERIFICATION
+// WEBSITE reCAPTCHA V2 VERIFICATION
 async function verifyCaptcha(token, ip) {
     const secret = process.env.RECAPTCHA_SECRET_KEY;
 
@@ -54,16 +57,14 @@ async function verifyCaptcha(token, ip) {
                     "Content-Type": "application/x-www-form-urlencoded"
                 },
                 body: new URLSearchParams({
-                    secret: secret,
+                    secret,
                     response: token,
                     remoteip: ip
                 })
             }
         );
 
-        if (!response.ok) {
-            return false;
-        }
+        if (!response.ok) return false;
 
         const result = await response.json();
 
@@ -71,11 +72,152 @@ async function verifyCaptcha(token, ip) {
 
     } catch (error) {
         console.error(
-            "CAPTCHA verification error:",
+            "Website CAPTCHA error:",
             error.message
         );
 
         return false;
+    }
+}
+
+// ANDROID reCAPTCHA ENTERPRISE VERIFICATION
+async function verifyAndroidCaptcha(token, req) {
+    const projectId = process.env.RECAPTCHA_PROJECT_ID;
+    const apiKey = process.env.RECAPTCHA_ENTERPRISE_API_KEY;
+    const siteKey = process.env.RECAPTCHA_ANDROID_SITE_KEY;
+
+    if (!projectId || !apiKey || !siteKey || !token) {
+        console.error(
+            "Android reCAPTCHA configuration is missing."
+        );
+
+        return {
+            valid: false,
+            reason: "CONFIGURATION_MISSING"
+        };
+    }
+
+    try {
+        const endpoint =
+            "https://recaptchaenterprise.googleapis.com/v1/projects/" +
+            encodeURIComponent(projectId) +
+            "/assessments?key=" +
+            encodeURIComponent(apiKey);
+
+        const response = await fetch(endpoint, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json"
+            },
+            body: JSON.stringify({
+                event: {
+                    token: token,
+                    siteKey: siteKey,
+                    expectedAction: ANDROID_LOGIN_ACTION,
+                    userIpAddress: req.ip,
+                    userAgent: req.get("user-agent") || ""
+                }
+            })
+        });
+
+        const assessment = await response.json();
+
+        if (!response.ok) {
+            console.error(
+                "Google Enterprise API error:",
+                assessment.error?.message || response.status
+            );
+
+            return {
+                valid: false,
+                reason: "GOOGLE_API_ERROR"
+            };
+        }
+
+        const properties = assessment.tokenProperties || {};
+        const risk = assessment.riskAnalysis || {};
+
+        // TOKEN VALIDITY
+        if (properties.valid !== true) {
+            console.warn(
+                "Android CAPTCHA invalid:",
+                properties.invalidReason || "UNKNOWN"
+            );
+
+            return {
+                valid: false,
+                reason: "INVALID_TOKEN"
+            };
+        }
+
+        // ANDROID PACKAGE VERIFICATION
+        if (
+            properties.androidPackageName !==
+            ANDROID_PACKAGE_NAME
+        ) {
+            console.warn(
+                "Android CAPTCHA package mismatch."
+            );
+
+            return {
+                valid: false,
+                reason: "PACKAGE_MISMATCH"
+            };
+        }
+
+        // ACTION VERIFICATION
+        if (
+            properties.action !== ANDROID_LOGIN_ACTION
+        ) {
+            console.warn(
+                "Android CAPTCHA action mismatch:",
+                properties.action
+            );
+
+            return {
+                valid: false,
+                reason: "ACTION_MISMATCH"
+            };
+        }
+
+        // RISK SCORE CHECK
+        const score = Number(risk.score);
+
+        const minimumScore = Number(
+            process.env.RECAPTCHA_MIN_SCORE || 0.5
+        );
+
+        if (
+            !Number.isFinite(score) ||
+            score < minimumScore
+        ) {
+            console.warn(
+                "Android CAPTCHA low score:",
+                score
+            );
+
+            return {
+                valid: false,
+                reason: "LOW_SCORE",
+                score
+            };
+        }
+
+        return {
+            valid: true,
+            score
+        };
+
+    } catch (error) {
+        console.error(
+            "Android CAPTCHA verification error:",
+            error.message
+        );
+
+        return {
+            valid: false,
+            reason: "VERIFICATION_ERROR"
+        };
     }
 }
 
@@ -133,7 +275,9 @@ function isAccountActive(user) {
 async function logSecurity(data = {}) {
     try {
         if (!securityLogs) {
-            console.error("Security logs collection is not ready.");
+            console.error(
+                "Security logs collection is not ready."
+            );
             return;
         }
 
@@ -153,7 +297,10 @@ async function logSecurity(data = {}) {
         });
 
     } catch (error) {
-        console.error("Security log error:", error.message);
+        console.error(
+            "Security log error:",
+            error.message
+        );
     }
 }
 
@@ -178,13 +325,20 @@ async function ensureIndex(collection, keys, options = {}) {
     });
 
     if (existing) {
-        if (options.unique === true && existing.unique !== true) {
+        if (
+            options.unique === true &&
+            existing.unique !== true
+        ) {
             throw new Error(
                 `Existing index ${existing.name} is not unique.`
             );
         }
 
-        console.log("Index already exists:", existing.name);
+        console.log(
+            "Index already exists:",
+            existing.name
+        );
+
         return;
     }
 
@@ -193,8 +347,7 @@ async function ensureIndex(collection, keys, options = {}) {
     console.log("Index created:", keys);
 }
 
-// REGISTER
-// Normal registration আগের মতো ACTIVE থাকবে।
+// REGISTER - WEBSITE reCAPTCHA V2
 app.post("/api/register", async (req, res) => {
     try {
         const {
@@ -208,7 +361,6 @@ app.post("/api/register", async (req, res) => {
             captchaToken
         } = req.body;
 
-        // GOOGLE CAPTCHA CHECK
         const captchaValid = await verifyCaptcha(
             captchaToken,
             req.ip
@@ -324,30 +476,16 @@ app.post("/api/register", async (req, res) => {
     }
 });
 
-// LOGIN
-app.post("/api/login", loginLimiter, async (req, res) => {
+// SHARED LOGIN LOGIC
+async function handleLogin(req, res) {
     try {
         const {
             identifier,
             number,
             gmail,
             password,
-            Password,
-            captchaToken
+            Password
         } = req.body;
-
-        // GOOGLE CAPTCHA CHECK
-        const captchaValid = await verifyCaptcha(
-            captchaToken,
-            req.ip
-        );
-
-        if (!captchaValid) {
-            return res.status(400).json({
-                success: false,
-                message: "CAPTCHA verification failed. Please try again."
-            });
-        }
 
         const loginValue = String(
             identifier || number || gmail || ""
@@ -393,8 +531,6 @@ app.post("/api/login", loginLimiter, async (req, res) => {
         }
 
         // ADMIN REGISTRATION AUTO ACTIVATION
-        // 24 HOURS COMPLETE হলে ACTIVE হবে
-
         if (user.status === "REGISTERED_ADMIN") {
 
             const registeredTime = new Date(
@@ -422,7 +558,8 @@ app.post("/api/login", loginLimiter, async (req, res) => {
                 });
             }
 
-            const elapsedTime = currentTime - registeredTime;
+            const elapsedTime =
+                currentTime - registeredTime;
 
             if (elapsedTime < ADMIN_REGISTRATION_WAIT) {
 
@@ -453,13 +590,15 @@ app.post("/api/login", loginLimiter, async (req, res) => {
                 });
             }
 
-            // 24 HOURS COMPLETE: ACTIVATE ACCOUNT
+            // 24 HOURS COMPLETE: ACTIVATE
             const activationResult = await users.updateOne(
                 {
                     _id: user._id,
                     status: "REGISTERED_ADMIN",
                     registeredAdminAt: user.registeredAdminAt,
-                    blocked: { $nin: [true, "true", "TRUE"] }
+                    blocked: {
+                        $nin: [true, "true", "TRUE"]
+                    }
                 },
                 {
                     $set: {
@@ -490,7 +629,7 @@ app.post("/api/login", loginLimiter, async (req, res) => {
             });
         }
 
-        // FIRST ACCOUNT STATUS CHECK
+        // ACCOUNT STATUS CHECK
         if (!isAccountActive(user)) {
             await logSecurity({
                 event: "LOGIN_BLOCKED_INACTIVE_ACCOUNT",
@@ -511,7 +650,10 @@ app.post("/api/login", loginLimiter, async (req, res) => {
         }
 
         // ACCOUNT LOCK CHECK
-        if (user.lockUntil && new Date(user.lockUntil) > new Date()) {
+        if (
+            user.lockUntil &&
+            new Date(user.lockUntil) > new Date()
+        ) {
             const remainingSeconds = Math.ceil(
                 (new Date(user.lockUntil).getTime() - Date.now()) / 1000
             );
@@ -543,7 +685,9 @@ app.post("/api/login", loginLimiter, async (req, res) => {
         );
 
         if (!validPassword) {
-            const attempts = (user.failedAttempts || 0) + 1;
+            const attempts =
+                (user.failedAttempts || 0) + 1;
+
             const isLocked = attempts >= LOCK_LIMIT;
 
             const update = isLocked
@@ -604,8 +748,6 @@ app.post("/api/login", loginLimiter, async (req, res) => {
         }
 
         // FINAL ATOMIC ACCOUNT STATUS CHECK
-        // Admin একই সময়ে Block করলেও login আটকাবে।
-
         const finalCheck = await users.updateOne(
             {
                 _id: user._id,
@@ -674,11 +816,58 @@ app.post("/api/login", loginLimiter, async (req, res) => {
             message: "Login failed. Please try again."
         });
     }
+}
+
+// WEBSITE LOGIN - reCAPTCHA V2
+app.post("/api/login", loginLimiter, async (req, res) => {
+    const captchaValid = await verifyCaptcha(
+        req.body.captchaToken,
+        req.ip
+    );
+
+    if (!captchaValid) {
+        return res.status(400).json({
+            success: false,
+            message: "CAPTCHA verification failed. Please try again."
+        });
+    }
+
+    return handleLogin(req, res);
+});
+
+// ANDROID LOGIN - reCAPTCHA ENTERPRISE
+app.post("/api/app/login", loginLimiter, async (req, res) => {
+
+    const captchaResult = await verifyAndroidCaptcha(
+        req.body.captchaToken,
+        req
+    );
+
+    if (!captchaResult.valid) {
+        await logSecurity({
+            event: "ANDROID_CAPTCHA_FAILED",
+            identifier: String(
+                req.body.identifier || ""
+            ).trim(),
+            ip: req.ip,
+            userAgent: req.get("user-agent") || "",
+            message: captchaResult.reason || "Android CAPTCHA failed"
+        });
+
+        return res.status(403).json({
+            success: false,
+            message: "Security verification failed. Please try again."
+        });
+    }
+
+    return handleLogin(req, res);
 });
 
 // FRONTEND FALLBACK
 app.get(/.*/, (req, res) => {
-    res.sendFile(path.join(__dirname, "public", "index.html"));
+    res.sendFile(
+        path.join(__dirname, "public", "index.html")
+    );
 });
 
 // START SERVER
@@ -692,7 +881,8 @@ async function startServer() {
             throw new Error("RECAPTCHA_SECRET_KEY is missing.");
         }
 
-        const dbName = process.env.DB_NAME || "docu_easy";
+        const dbName =
+            process.env.DB_NAME || "docu_easy";
 
         await client.connect();
 
@@ -720,6 +910,18 @@ async function startServer() {
         );
 
         console.log("MongoDB connected:", dbName);
+
+        // Android configuration warning.
+        // Website can still run if Android settings are missing.
+        if (
+            !process.env.RECAPTCHA_PROJECT_ID ||
+            !process.env.RECAPTCHA_ENTERPRISE_API_KEY ||
+            !process.env.RECAPTCHA_ANDROID_SITE_KEY
+        ) {
+            console.warn(
+                "WARNING: Android reCAPTCHA Enterprise settings are incomplete. Android login will be rejected."
+            );
+        }
 
         app.listen(PORT, () => {
             console.log(
