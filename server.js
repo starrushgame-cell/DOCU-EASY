@@ -26,9 +26,8 @@ const LOCK_TIME = 3 * 60 * 1000;
 const ADMIN_REGISTRATION_WAIT = 24 * 60 * 60 * 1000;
 
 const ANDROID_PACKAGE_NAME = "com.example.docueasy";
-const ANDROID_LOGIN_ACTION = "login";
 
-// LOGIN RATE LIMIT
+// RATE LIMIT
 const loginLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
     limit: 30,
@@ -40,13 +39,22 @@ const loginLimiter = rateLimit({
     }
 });
 
-// WEBSITE reCAPTCHA V2 VERIFICATION
+const registerLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    limit: 10,
+    standardHeaders: "draft-8",
+    legacyHeaders: false,
+    message: {
+        success: false,
+        message: "Too many registration attempts. Try again later."
+    }
+});
+
+// WEBSITE reCAPTCHA V2
 async function verifyCaptcha(token, ip) {
     const secret = process.env.RECAPTCHA_SECRET_KEY;
 
-    if (!secret || !token) {
-        return false;
-    }
+    if (!secret || !token) return false;
 
     try {
         const response = await fetch(
@@ -71,25 +79,19 @@ async function verifyCaptcha(token, ip) {
         return result.success === true;
 
     } catch (error) {
-        console.error(
-            "Website CAPTCHA error:",
-            error.message
-        );
-
+        console.error("Website CAPTCHA error:", error.message);
         return false;
     }
 }
 
-// ANDROID reCAPTCHA ENTERPRISE VERIFICATION
-async function verifyAndroidCaptcha(token, req) {
+// ANDROID reCAPTCHA ENTERPRISE
+async function verifyAndroidCaptcha(token, req, expectedAction) {
     const projectId = process.env.RECAPTCHA_PROJECT_ID;
     const apiKey = process.env.RECAPTCHA_ENTERPRISE_API_KEY;
     const siteKey = process.env.RECAPTCHA_ANDROID_SITE_KEY;
 
     if (!projectId || !apiKey || !siteKey || !token) {
-        console.error(
-            "Android reCAPTCHA configuration is missing."
-        );
+        console.error("Android reCAPTCHA configuration is missing.");
 
         return {
             valid: false,
@@ -111,9 +113,9 @@ async function verifyAndroidCaptcha(token, req) {
             },
             body: JSON.stringify({
                 event: {
-                    token: token,
-                    siteKey: siteKey,
-                    expectedAction: ANDROID_LOGIN_ACTION,
+                    token,
+                    siteKey,
+                    expectedAction,
                     userIpAddress: req.ip,
                     userAgent: req.get("user-agent") || ""
                 }
@@ -137,7 +139,6 @@ async function verifyAndroidCaptcha(token, req) {
         const properties = assessment.tokenProperties || {};
         const risk = assessment.riskAnalysis || {};
 
-        // TOKEN VALIDITY
         if (properties.valid !== true) {
             console.warn(
                 "Android CAPTCHA invalid:",
@@ -150,14 +151,10 @@ async function verifyAndroidCaptcha(token, req) {
             };
         }
 
-        // ANDROID PACKAGE VERIFICATION
         if (
-            properties.androidPackageName !==
-            ANDROID_PACKAGE_NAME
+            properties.androidPackageName !== ANDROID_PACKAGE_NAME
         ) {
-            console.warn(
-                "Android CAPTCHA package mismatch."
-            );
+            console.warn("Android CAPTCHA package mismatch.");
 
             return {
                 valid: false,
@@ -165,13 +162,12 @@ async function verifyAndroidCaptcha(token, req) {
             };
         }
 
-        // ACTION VERIFICATION
-        if (
-            properties.action !== ANDROID_LOGIN_ACTION
-        ) {
+        if (properties.action !== expectedAction) {
             console.warn(
                 "Android CAPTCHA action mismatch:",
-                properties.action
+                properties.action,
+                "Expected:",
+                expectedAction
             );
 
             return {
@@ -180,7 +176,6 @@ async function verifyAndroidCaptcha(token, req) {
             };
         }
 
-        // RISK SCORE CHECK
         const score = Number(risk.score);
 
         const minimumScore = Number(
@@ -191,10 +186,7 @@ async function verifyAndroidCaptcha(token, req) {
             !Number.isFinite(score) ||
             score < minimumScore
         ) {
-            console.warn(
-                "Android CAPTCHA low score:",
-                score
-            );
+            console.warn("Android CAPTCHA low score:", score);
 
             return {
                 valid: false,
@@ -252,7 +244,7 @@ function getIdentifier(user, fallback = "") {
     );
 }
 
-// ACCOUNT STATUS CHECK
+// ACCOUNT STATUS
 function isAccountActive(user) {
     if (!user) return false;
 
@@ -264,20 +256,14 @@ function isAccountActive(user) {
         .trim()
         .toUpperCase();
 
-    if (blocked === "true") return false;
-
-    if (status !== "ACTIVE") return false;
-
-    return true;
+    return blocked !== "true" && status === "ACTIVE";
 }
 
 // SECURITY LOG
 async function logSecurity(data = {}) {
     try {
         if (!securityLogs) {
-            console.error(
-                "Security logs collection is not ready."
-            );
+            console.error("Security logs collection is not ready.");
             return;
         }
 
@@ -297,17 +283,13 @@ async function logSecurity(data = {}) {
         });
 
     } catch (error) {
-        console.error(
-            "Security log error:",
-            error.message
-        );
+        console.error("Security log error:", error.message);
     }
 }
 
-// SAFE INDEX CREATION
+// INDEX CREATION
 async function ensureIndex(collection, keys, options = {}) {
     const indexes = await collection.indexes();
-
     const requestedKeys = Object.entries(keys);
 
     const existing = indexes.find(index => {
@@ -315,30 +297,23 @@ async function ensureIndex(collection, keys, options = {}) {
 
         return (
             existingKeys.length === requestedKeys.length &&
-            requestedKeys.every(([key, value], indexPosition) => {
+            requestedKeys.every(([key, value], position) => {
                 return (
-                    existingKeys[indexPosition][0] === key &&
-                    existingKeys[indexPosition][1] === value
+                    existingKeys[position][0] === key &&
+                    existingKeys[position][1] === value
                 );
             })
         );
     });
 
     if (existing) {
-        if (
-            options.unique === true &&
-            existing.unique !== true
-        ) {
+        if (options.unique === true && existing.unique !== true) {
             throw new Error(
                 `Existing index ${existing.name} is not unique.`
             );
         }
 
-        console.log(
-            "Index already exists:",
-            existing.name
-        );
-
+        console.log("Index already exists:", existing.name);
         return;
     }
 
@@ -347,8 +322,8 @@ async function ensureIndex(collection, keys, options = {}) {
     console.log("Index created:", keys);
 }
 
-// REGISTER - WEBSITE reCAPTCHA V2
-app.post("/api/register", async (req, res) => {
+// SHARED REGISTRATION LOGIC
+async function handleRegister(req, res) {
     try {
         const {
             name,
@@ -357,21 +332,8 @@ app.post("/api/register", async (req, res) => {
             password,
             Password,
             photo,
-            Photo,
-            captchaToken
+            Photo
         } = req.body;
-
-        const captchaValid = await verifyCaptcha(
-            captchaToken,
-            req.ip
-        );
-
-        if (!captchaValid) {
-            return res.status(400).json({
-                success: false,
-                message: "CAPTCHA verification failed. Please try again."
-            });
-        }
 
         const finalPassword = password || Password;
         const finalPhoto = photo || Photo || "";
@@ -390,8 +352,16 @@ app.post("/api/register", async (req, res) => {
             });
         }
 
+        const cleanName = String(name).trim();
         const cleanNumber = String(number).trim();
         const cleanGmail = String(gmail).trim().toLowerCase();
+
+        if (!/^\S+@\S+\.\S+$/.test(cleanGmail)) {
+            return res.status(400).json({
+                success: false,
+                message: "Enter a valid email address."
+            });
+        }
 
         const existing = await users.findOne({
             $or: [
@@ -406,7 +376,7 @@ app.post("/api/register", async (req, res) => {
                 identifier: cleanGmail,
                 gmail: cleanGmail,
                 number: cleanNumber,
-                name: String(name).trim(),
+                name: cleanName,
                 ip: req.ip,
                 userAgent: req.get("user-agent") || "",
                 message: "Number or Gmail already registered"
@@ -424,7 +394,7 @@ app.post("/api/register", async (req, res) => {
         );
 
         const newUser = {
-            name: String(name).trim(),
+            name: cleanName,
             number: cleanNumber,
             gmail: cleanGmail,
             password: hashedPassword,
@@ -474,6 +444,51 @@ app.post("/api/register", async (req, res) => {
             message: "Registration failed."
         });
     }
+}
+
+// WEBSITE REGISTER - V2 CAPTCHA
+app.post("/api/register", registerLimiter, async (req, res) => {
+    const captchaValid = await verifyCaptcha(
+        req.body.captchaToken,
+        req.ip
+    );
+
+    if (!captchaValid) {
+        return res.status(400).json({
+            success: false,
+            message: "CAPTCHA verification failed. Please try again."
+        });
+    }
+
+    return handleRegister(req, res);
+});
+
+// ANDROID REGISTER - ENTERPRISE CAPTCHA
+app.post("/api/app/register", registerLimiter, async (req, res) => {
+    const captchaResult = await verifyAndroidCaptcha(
+        req.body.captchaToken,
+        req,
+        "register"
+    );
+
+    if (!captchaResult.valid) {
+        await logSecurity({
+            event: "ANDROID_REGISTER_CAPTCHA_FAILED",
+            identifier: String(req.body.gmail || "").trim(),
+            gmail: String(req.body.gmail || "").trim().toLowerCase(),
+            number: String(req.body.number || "").trim(),
+            ip: req.ip,
+            userAgent: req.get("user-agent") || "",
+            message: captchaResult.reason || "Android registration CAPTCHA failed"
+        });
+
+        return res.status(403).json({
+            success: false,
+            message: "Security verification failed. Please try again."
+        });
+    }
+
+    return handleRegister(req, res);
 });
 
 // SHARED LOGIN LOGIC
@@ -512,7 +527,6 @@ async function handleLogin(req, res) {
         const ip = req.ip;
         const userAgent = req.get("user-agent") || "";
 
-        // UNKNOWN ACCOUNT
         if (!user) {
             await logSecurity({
                 event: "LOGIN_FAILED_UNKNOWN_ACCOUNT",
@@ -530,9 +544,8 @@ async function handleLogin(req, res) {
             });
         }
 
-        // ADMIN REGISTRATION AUTO ACTIVATION
+        // ADMIN AUTO ACTIVATION AFTER 24 HOURS
         if (user.status === "REGISTERED_ADMIN") {
-
             const registeredTime = new Date(
                 user.registeredAdminAt
             ).getTime();
@@ -558,11 +571,9 @@ async function handleLogin(req, res) {
                 });
             }
 
-            const elapsedTime =
-                currentTime - registeredTime;
+            const elapsedTime = currentTime - registeredTime;
 
             if (elapsedTime < ADMIN_REGISTRATION_WAIT) {
-
                 const remainingMilliseconds =
                     ADMIN_REGISTRATION_WAIT - elapsedTime;
 
@@ -590,7 +601,6 @@ async function handleLogin(req, res) {
                 });
             }
 
-            // 24 HOURS COMPLETE: ACTIVATE
             const activationResult = await users.updateOne(
                 {
                     _id: user._id,
@@ -629,7 +639,7 @@ async function handleLogin(req, res) {
             });
         }
 
-        // ACCOUNT STATUS CHECK
+        // STATUS CHECK
         if (!isAccountActive(user)) {
             await logSecurity({
                 event: "LOGIN_BLOCKED_INACTIVE_ACCOUNT",
@@ -649,7 +659,7 @@ async function handleLogin(req, res) {
             });
         }
 
-        // ACCOUNT LOCK CHECK
+        // LOCK CHECK
         if (
             user.lockUntil &&
             new Date(user.lockUntil) > new Date()
@@ -678,16 +688,14 @@ async function handleLogin(req, res) {
             });
         }
 
-        // VERIFY PASSWORD
+        // PASSWORD CHECK
         const validPassword = await bcrypt.compare(
             String(loginPassword),
             user.password
         );
 
         if (!validPassword) {
-            const attempts =
-                (user.failedAttempts || 0) + 1;
-
+            const attempts = (user.failedAttempts || 0) + 1;
             const isLocked = attempts >= LOCK_LIMIT;
 
             const update = isLocked
@@ -747,7 +755,7 @@ async function handleLogin(req, res) {
             });
         }
 
-        // FINAL ATOMIC ACCOUNT STATUS CHECK
+        // FINAL ACCOUNT STATUS CHECK
         const finalCheck = await users.updateOne(
             {
                 _id: user._id,
@@ -789,7 +797,6 @@ async function handleLogin(req, res) {
             });
         }
 
-        // SUCCESS LOG
         await logSecurity({
             event: "LOGIN_SUCCESS",
             identifier: getIdentifier(user, loginValue),
@@ -818,7 +825,7 @@ async function handleLogin(req, res) {
     }
 }
 
-// WEBSITE LOGIN - reCAPTCHA V2
+// WEBSITE LOGIN - V2 CAPTCHA
 app.post("/api/login", loginLimiter, async (req, res) => {
     const captchaValid = await verifyCaptcha(
         req.body.captchaToken,
@@ -835,20 +842,18 @@ app.post("/api/login", loginLimiter, async (req, res) => {
     return handleLogin(req, res);
 });
 
-// ANDROID LOGIN - reCAPTCHA ENTERPRISE
+// ANDROID LOGIN - ENTERPRISE CAPTCHA
 app.post("/api/app/login", loginLimiter, async (req, res) => {
-
     const captchaResult = await verifyAndroidCaptcha(
         req.body.captchaToken,
-        req
+        req,
+        "login"
     );
 
     if (!captchaResult.valid) {
         await logSecurity({
             event: "ANDROID_CAPTCHA_FAILED",
-            identifier: String(
-                req.body.identifier || ""
-            ).trim(),
+            identifier: String(req.body.identifier || "").trim(),
             ip: req.ip,
             userAgent: req.get("user-agent") || "",
             message: captchaResult.reason || "Android CAPTCHA failed"
@@ -881,8 +886,7 @@ async function startServer() {
             throw new Error("RECAPTCHA_SECRET_KEY is missing.");
         }
 
-        const dbName =
-            process.env.DB_NAME || "docu_easy";
+        const dbName = process.env.DB_NAME || "docu_easy";
 
         await client.connect();
 
@@ -891,7 +895,6 @@ async function startServer() {
         users = db.collection("users");
         securityLogs = db.collection("security_logs");
 
-        // CREATE OR REUSE INDEXES
         await ensureIndex(
             users,
             { gmail: 1 },
@@ -911,15 +914,13 @@ async function startServer() {
 
         console.log("MongoDB connected:", dbName);
 
-        // Android configuration warning.
-        // Website can still run if Android settings are missing.
         if (
             !process.env.RECAPTCHA_PROJECT_ID ||
             !process.env.RECAPTCHA_ENTERPRISE_API_KEY ||
             !process.env.RECAPTCHA_ANDROID_SITE_KEY
         ) {
             console.warn(
-                "WARNING: Android reCAPTCHA Enterprise settings are incomplete. Android login will be rejected."
+                "WARNING: Android reCAPTCHA settings are incomplete. Android registration and login will be rejected."
             );
         }
 
