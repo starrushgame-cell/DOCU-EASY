@@ -8,9 +8,7 @@
     <script src="https://www.google.com/recaptcha/api.js?onload=onCaptchaLoaded&render=explicit" async defer></script>
 
     <style>
-        * {
-            box-sizing: border-box;
-        }
+        * { box-sizing: border-box; }
 
         body {
             margin: 0;
@@ -31,13 +29,9 @@
             background: #102442;
             border-radius: 16px;
             text-align: center;
-            box-shadow: 0 8px 30px #0005;
         }
 
-        h2 {
-            margin-top: 0;
-            font-size: 25px;
-        }
+        h2 { margin-top: 0; }
 
         p {
             color: #AAB8CC;
@@ -67,22 +61,16 @@
 </head>
 
 <body>
-
 <div class="card">
-
     <div class="brand">DOCU EASY</div>
 
     <h2>Security Verification</h2>
 
-    <p>
-        Please confirm that you are not a robot
-        to continue.
-    </p>
+    <p>Please confirm that you are not a robot to continue.</p>
 
     <div id="captcha"></div>
 
     <div id="message">Loading Google CAPTCHA...</div>
-
 </div>
 
 <script>
@@ -91,17 +79,63 @@
     const flow = params.get("flow");
     const state = params.get("state");
 
-    const SITE_KEY = "6Leds0IuAAAAAMFHjZejaM0wXFhEsqW5Id7KXv8H";
+    const SITE_KEY = "6LfsiEQuAAAAABKM6Ev4qseLbgRGVxPS_vZKQ3Jv";
 
     let widgetId = null;
     let completed = false;
 
-    function showMessage(text) {
-        document.getElementById("message").textContent = text;
+    function showMessage(message) {
+        document.getElementById("message").textContent = message;
+    }
+
+    async function onCaptchaSuccess(token) {
+        if (completed || !token) return;
+
+        completed = true;
+        showMessage("Verifying with Google...");
+
+        try {
+            const response = await fetch("/api/app/captcha/verify", {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json"
+                },
+                body: JSON.stringify({
+                    flow: flow,
+                    state: state,
+                    captchaToken: token
+                })
+            });
+
+            const result = await response.json();
+
+            if (!response.ok || !result.success || !result.ticket) {
+                throw new Error(
+                    result.message || "Verification failed."
+                );
+            }
+
+            showMessage("Verification successful. Returning to app...");
+
+            const callbackUrl =
+                "docueasy://captcha" +
+                "?flow=" + encodeURIComponent(flow) +
+                "&state=" + encodeURIComponent(state) +
+                "&ticket=" + encodeURIComponent(result.ticket);
+
+            window.location.href = callbackUrl;
+
+        } catch (error) {
+            completed = false;
+            showMessage(error.message || "Verification failed. Please try again.");
+
+            if (widgetId !== null) {
+                grecaptcha.reset(widgetId);
+            }
+        }
     }
 
     function onCaptchaLoaded() {
-
         if (!["login", "register"].includes(flow)) {
             showMessage("Invalid verification request.");
             return;
@@ -113,26 +147,9 @@
         }
 
         try {
-
             widgetId = grecaptcha.render("captcha", {
                 sitekey: SITE_KEY,
-
-                callback: function(token) {
-
-                    if (completed || !token) return;
-
-                    completed = true;
-
-                    showMessage("Verification successful. Returning to app...");
-
-                    const callbackUrl =
-                        "docueasy://captcha" +
-                        "?flow=" + encodeURIComponent(flow) +
-                        "&state=" + encodeURIComponent(state) +
-                        "&token=" + encodeURIComponent(token);
-
-                    window.location.href = callbackUrl;
-                },
+                callback: onCaptchaSuccess,
 
                 "expired-callback": function() {
                     completed = false;
@@ -150,13 +167,10 @@
             showMessage("Please complete Google verification.");
 
         } catch (error) {
-
             console.error(error);
             showMessage("Unable to load CAPTCHA. Please retry.");
-
         }
     }
 </script>
-
 </body>
 </html>
