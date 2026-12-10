@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>DOCU EASY - Security Verification</title>
+
+    <script src="https://www.google.com/recaptcha/api.js?onload=onCaptchaLoaded&render=explicit" async defer></script>
+
+    <style>
+        * {
+            box-sizing: border-box;
+        }
+
+        body {
+            margin: 0;
+            min-height: 100vh;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 20px;
+            background: #07152F;
+            color: white;
+            font-family: Arial, sans-serif;
+        }
+
+        .card {
+            width: 100%;
+            max-width: 400px;
+            padding: 28px 20px;
+            background: #102442;
+            border-radius: 16px;
+            text-align: center;
+            box-shadow: 0 8px 30px #0005;
+        }
+
+        h2 {
+            margin-top: 0;
+            font-size: 25px;
+        }
+
+        p {
+            color: #AAB8CC;
+            font-size: 14px;
+            line-height: 1.5;
+        }
+
+        #captcha {
+            display: flex;
+            justify-content: center;
+            margin: 25px 0;
+            min-height: 78px;
+        }
+
+        #message {
+            min-height: 24px;
+            color: #65C8FF;
+            font-size: 13px;
+        }
+
+        .brand {
+            color: #65C8FF;
+            font-weight: bold;
+            letter-spacing: 2px;
+        }
+    </style>
+</head>
+
+<body>
+
+<div class="card">
+
+    <div class="brand">DOCU EASY</div>
+
+    <h2>Security Verification</h2>
+
+    <p>
+        Please confirm that you are not a robot
+        to continue.
+    </p>
+
+    <div id="captcha"></div>
+
+    <div id="message">Loading Google CAPTCHA...</div>
+
+</div>
+
+<script>
+    const params = new URLSearchParams(window.location.search);
+
+    const flow = params.get("flow");
+    const state = params.get("state");
+
+    const SITE_KEY = "6Leds0IuAAAAAMFHjZejaM0wXFhEsqW5Id7KXv8H";
+
+    let widgetId = null;
+    let completed = false;
+
+    function showMessage(text) {
+        document.getElementById("message").textContent = text;
+    }
+
+    function onCaptchaLoaded() {
+
+        if (!["login", "register"].includes(flow)) {
+            showMessage("Invalid verification request.");
+            return;
+        }
+
+        if (!state || !/^[a-zA-Z0-9_-]{20,100}$/.test(state)) {
+            showMessage("Invalid verification session.");
+            return;
+        }
+
+        try {
+
+            widgetId = grecaptcha.render("captcha", {
+                sitekey: SITE_KEY,
+
+                callback: function(token) {
+
+                    if (completed || !token) return;
+
+                    completed = true;
+
+                    showMessage("Verification successful. Returning to app...");
+
+                    const callbackUrl =
+                        "docueasy://captcha" +
+                        "?flow=" + encodeURIComponent(flow) +
+                        "&state=" + encodeURIComponent(state) +
+                        "&token=" + encodeURIComponent(token);
+
+                    window.location.href = callbackUrl;
+                },
+
+                "expired-callback": function() {
+                    completed = false;
+                    showMessage("Verification expired. Please try again.");
+                },
+
+                "error-callback": function() {
+                    completed = false;
+                    showMessage("CAPTCHA error. Check your internet and retry.");
+                },
+
+                theme: "dark"
+            });
+
+            showMessage("Please complete Google verification.");
+
+        } catch (error) {
+
+            console.error(error);
+            showMessage("Unable to load CAPTCHA. Please retry.");
+
+        }
+    }
+</script>
+
+</body>
+</html>

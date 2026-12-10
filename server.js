@@ -1,5 +1,6 @@
 const express = require("express");
 const path = require("path");
+const crypto = require("crypto");
 const bcrypt = require("bcryptjs");
 const { MongoClient } = require("mongodb");
 const { rateLimit } = require("express-rate-limit");
@@ -25,15 +26,17 @@ const client = new MongoClient(process.env.MONGODB_URI);
 let db;
 let users;
 let securityLogs;
+let captchaTickets;
 
 const LOCK_LIMIT = 3;
 const LOCK_TIME = 3 * 60 * 1000;
 const ADMIN_REGISTRATION_WAIT = 24 * 60 * 60 * 1000;
 
-const ANDROID_PACKAGE_NAME = "com.example.docueasy";
-
-// Android photo limit: approximately 5 MB original image
 const MAX_ANDROID_PHOTO_LENGTH = 7 * 1024 * 1024;
+const CAPTCHA_TICKET_LIFETIME = 3 * 60 * 1000;
+
+const RECAPTCHA_HOSTNAME =
+    process.env.RECAPTCHA_HOSTNAME || "docu-easy.onrender.com";
 
 // RATE LIMIT
 const loginLimiter = rateLimit({
@@ -58,12 +61,34 @@ const registerLimiter = rateLimit({
     }
 });
 
-// WEBSITE reCAPTCHA V2
+const captchaLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    limit: 30,
+    standardHeaders: "draft-8",
+    legacyHeaders: false
+});
+
+// HELPERS
+function validFlow(flow) {
+    return flow === "login" || flow === "register";
+}
+
+function validState(state) {
+    return (
+        typeof state === "string" &&
+        /^[a-zA-Z0-9_-]{20,100}$/.test(state)
+    );
+}
+
+// GOOGLE RECAPTCHA V2 VERIFICATION
 async function verifyCaptcha(token, ip) {
     const secret = process.env.RECAPTCHA_SECRET_KEY;
 
     if (!secret || !token || typeof token !== "string") {
-        return false;
+        return {
+            valid: false,
+            reason: "MISSING_TOKEN_OR_SECRET"
+        };
     }
 
     try {
@@ -83,181 +108,47 @@ async function verifyCaptcha(token, ip) {
         );
 
         if (!response.ok) {
-            console.error(
-                "Website CAPTCHA HTTP error:",
-                response.status
-            );
-            return false;
+            console.error("Google CAPTCHA HTTP error:", response.status);
+
+            return {
+                valid: false,
+                reason: "GOOGLE_HTTP_ERROR"
+            };
         }
 
         const result = await response.json();
 
-        return result.success === true;
-
-    } catch (error) {
-        console.error("Website CAPTCHA error:", error.message);
-        return false;
-    }
-}
-
-// ANDROID reCAPTCHA ENTERPRISE
-async function verifyAndroidCaptcha(token, req, expectedAction) {
-    const projectId = process.env.RECAPTCHA_PROJECT_ID;
-    const apiKey = process.env.RECAPTCHA_ENTERPRISE_API_KEY;
-    const siteKey = process.env.RECAPTCHA_ANDROID_SITE_KEY;
-
-    if (
-        !projectId ||
-        !apiKey ||
-        !siteKey ||
-        !token ||
-        typeof token !== "string"
-    ) {
-        console.error(
-            "Android reCAPTCHA configuration or token is missing."
-        );
-
-        return {
-            valid: false,
-            reason: "CONFIGURATION_MISSING"
-        };
-    }
-
-    // Validate score configuration
-    const minimumScore = Number(
-        process.env.RECAPTCHA_MIN_SCORE || 0.5
-    );
-
-    if (
-        !Number.isFinite(minimumScore) ||
-        minimumScore < 0 ||
-        minimumScore > 1
-    ) {
-        console.error("Invalid RECAPTCHA_MIN_SCORE configuration.");
-
-        return {
-            valid: false,
-            reason: "INVALID_SCORE_CONFIGURATION"
-        };
-    }
-
-    try {
-        const endpoint =
-            "https://recaptchaenterprise.googleapis.com/v1/projects/" +
-            encodeURIComponent(projectId) +
-            "/assessments?key=" +
-            encodeURIComponent(apiKey);
-
-        const response = await fetch(endpoint, {
-            method: "POST",
-            headers: {
-                "Content-Type": "application/json"
-            },
-            body: JSON.stringify({
-                event: {
-                    token,
-                    siteKey,
-                    expectedAction,
-                    userIpAddress: req.ip,
-                    userAgent: req.get("user-agent") || ""
-                }
-            })
-        });
-
-        const assessment = await response.json();
-
-        if (!response.ok) {
-            console.error(
-                "Google Enterprise API error:",
-                assessment.error?.message || response.status
-            );
-
-            return {
-                valid: false,
-                reason: "GOOGLE_API_ERROR"
-            };
-        }
-
-        const properties = assessment.tokenProperties || {};
-        const risk = assessment.riskAnalysis || {};
-
-        // TOKEN VALIDATION
-        if (properties.valid !== true) {
+        if (result.success !== true) {
             console.warn(
-                "Android CAPTCHA invalid:",
-                properties.invalidReason || "UNKNOWN"
+                "Google CAPTCHA rejected:",
+                result["error-codes"] || []
             );
 
             return {
                 valid: false,
-                reason: "INVALID_TOKEN"
+                reason: "GOOGLE_VERIFICATION_FAILED"
             };
         }
 
-        // ANDROID PACKAGE VALIDATION
-        if (
-            properties.androidPackageName !== ANDROID_PACKAGE_NAME
-        ) {
-            console.warn("Android CAPTCHA package mismatch.");
-
-            return {
-                valid: false,
-                reason: "PACKAGE_MISMATCH"
-            };
-        }
-
-        // ACTION VALIDATION
-        if (properties.action !== expectedAction) {
+        if (result.hostname !== RECAPTCHA_HOSTNAME) {
             console.warn(
-                "Android CAPTCHA action mismatch:",
-                properties.action,
-                "Expected:",
-                expectedAction
+                "CAPTCHA hostname mismatch:",
+                result.hostname
             );
 
             return {
                 valid: false,
-                reason: "ACTION_MISMATCH"
+                reason: "HOSTNAME_MISMATCH"
             };
         }
-
-        // SCORE VALIDATION
-        const score = Number(risk.score);
-
-        if (
-            !Number.isFinite(score) ||
-            score < 0 ||
-            score > 1 ||
-            score < minimumScore
-        ) {
-            console.warn(
-                "Android CAPTCHA score rejected:",
-                score,
-                "Minimum:",
-                minimumScore
-            );
-
-            return {
-                valid: false,
-                reason: "LOW_SCORE",
-                score
-            };
-        }
-
-        console.log(
-            `Android CAPTCHA verified: ${expectedAction}, score: ${score}`
-        );
 
         return {
             valid: true,
-            score
+            hostname: result.hostname
         };
 
     } catch (error) {
-        console.error(
-            "Android CAPTCHA verification error:",
-            error.message
-        );
+        console.error("CAPTCHA verification error:", error.message);
 
         return {
             valid: false,
@@ -266,7 +157,150 @@ async function verifyAndroidCaptcha(token, req, expectedAction) {
     }
 }
 
-// ANDROID PHOTO VALIDATION
+// CREATE SHORT-LIVED CAPTCHA TICKET
+async function createCaptchaTicket(flow, state, ip) {
+    const ticket = crypto.randomBytes(32).toString("hex");
+
+    const now = new Date();
+
+    await captchaTickets.insertOne({
+        ticket,
+        flow,
+        state,
+        ip: ip || "",
+        createdAt: now,
+        expiresAt: new Date(
+            now.getTime() + CAPTCHA_TICKET_LIFETIME
+        )
+    });
+
+    return ticket;
+}
+
+// CONSUME CAPTCHA TICKET - SINGLE USE
+async function consumeCaptchaTicket(req, res, expectedFlow) {
+    const ticket = req.body.captchaTicket;
+    const state = req.body.captchaState;
+
+    if (
+        typeof ticket !== "string" ||
+        !/^[a-f0-9]{64}$/.test(ticket) ||
+        !validState(state)
+    ) {
+        res.status(403).json({
+            success: false,
+            message: "Security verification failed. Please try again."
+        });
+
+        return false;
+    }
+
+    try {
+        const record = await captchaTickets.findOneAndDelete({
+            ticket,
+            flow: expectedFlow,
+            state,
+            expiresAt: { $gt: new Date() }
+        });
+
+        if (!record) {
+            res.status(403).json({
+                success: false,
+                message: "CAPTCHA expired or already used. Please verify again."
+            });
+
+            return false;
+        }
+
+        return true;
+
+    } catch (error) {
+        console.error("CAPTCHA ticket error:", error.message);
+
+        res.status(500).json({
+            success: false,
+            message: "Security verification error."
+        });
+
+        return false;
+    }
+}
+
+// ANDROID CAPTCHA PAGE
+app.get("/app-captcha", (req, res) => {
+    const flow = String(req.query.flow || "");
+    const state = String(req.query.state || "");
+
+    if (!validFlow(flow) || !validState(state)) {
+        return res.status(400).send("Invalid CAPTCHA request.");
+    }
+
+    res.setHeader("Cache-Control", "no-store");
+
+    res.sendFile(
+        path.join(__dirname, "public", "app-captcha.html")
+    );
+});
+
+// GOOGLE CAPTCHA SUCCESS -> SERVER TICKET
+app.post(
+    "/api/app/captcha/verify",
+    captchaLimiter,
+    async (req, res) => {
+        try {
+            const { flow, state, captchaToken } = req.body;
+
+            if (!validFlow(flow) || !validState(state)) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Invalid verification session."
+                });
+            }
+
+            const result = await verifyCaptcha(
+                captchaToken,
+                req.ip
+            );
+
+            if (!result.valid) {
+                await logSecurity({
+                    event: "ANDROID_CAPTCHA_FAILED",
+                    ip: req.ip,
+                    userAgent: req.get("user-agent") || "",
+                    message: result.reason
+                });
+
+                return res.status(403).json({
+                    success: false,
+                    message: "CAPTCHA verification failed. Please try again."
+                });
+            }
+
+            const ticket = await createCaptchaTicket(
+                flow,
+                state,
+                req.ip
+            );
+
+            return res.json({
+                success: true,
+                ticket,
+                flow,
+                state
+            });
+
+        } catch (error) {
+            console.error("CAPTCHA ticket creation error:", error);
+
+            return res.status(500).json({
+                success: false,
+                message: "Unable to complete verification."
+            });
+        }
+    }
+);
+
+// PHOTO VALIDATION
 function isValidAndroidPhoto(photo) {
     if (
         typeof photo !== "string" ||
@@ -276,10 +310,10 @@ function isValidAndroidPhoto(photo) {
         return false;
     }
 
-    const photoPattern =
+    const pattern =
         /^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/]+={0,2}$/i;
 
-    return photoPattern.test(photo);
+    return pattern.test(photo);
 }
 
 // HEALTH CHECK
@@ -303,7 +337,6 @@ function safeUser(user) {
     };
 }
 
-// IDENTIFIER
 function getIdentifier(user, fallback = "") {
     return (
         user?.gmail ||
@@ -313,7 +346,6 @@ function getIdentifier(user, fallback = "") {
     );
 }
 
-// ACCOUNT STATUS
 function isAccountActive(user) {
     if (!user) return false;
 
@@ -432,7 +464,6 @@ async function handleRegister(req, res, options = {}) {
             });
         }
 
-        // ANDROID PHOTO REQUIRED
         if (options.requirePhoto === true) {
             if (!isValidAndroidPhoto(finalPhoto)) {
                 return res.status(400).json({
@@ -525,14 +556,14 @@ async function handleRegister(req, res, options = {}) {
     }
 }
 
-// WEBSITE REGISTER - V2 CAPTCHA
+// WEBSITE REGISTER
 app.post("/api/register", registerLimiter, async (req, res) => {
-    const captchaValid = await verifyCaptcha(
+    const result = await verifyCaptcha(
         req.body.captchaToken,
         req.ip
     );
 
-    if (!captchaValid) {
+    if (!result.valid) {
         return res.status(400).json({
             success: false,
             message: "CAPTCHA verification failed. Please try again."
@@ -542,37 +573,24 @@ app.post("/api/register", registerLimiter, async (req, res) => {
     return handleRegister(req, res);
 });
 
-// ANDROID REGISTER - ENTERPRISE CAPTCHA
-app.post("/api/app/register", registerLimiter, async (req, res) => {
-    const captchaResult = await verifyAndroidCaptcha(
-        req.body.captchaToken,
-        req,
-        "register"
-    );
+// ANDROID REGISTER - V2 CHECKBOX TICKET
+app.post(
+    "/api/app/register",
+    registerLimiter,
+    async (req, res) => {
+        const valid = await consumeCaptchaTicket(
+            req,
+            res,
+            "register"
+        );
 
-    if (!captchaResult.valid) {
-        await logSecurity({
-            event: "ANDROID_REGISTER_CAPTCHA_FAILED",
-            identifier: String(req.body.gmail || "").trim(),
-            gmail: String(req.body.gmail || "").trim().toLowerCase(),
-            number: String(req.body.number || "").trim(),
-            ip: req.ip,
-            userAgent: req.get("user-agent") || "",
-            message: captchaResult.reason ||
-                "Android registration CAPTCHA failed"
-        });
+        if (!valid) return;
 
-        return res.status(403).json({
-            success: false,
-            message: "Security verification failed. Please try again."
+        return handleRegister(req, res, {
+            requirePhoto: true
         });
     }
-
-    // Android registration must include a valid profile photo
-    return handleRegister(req, res, {
-        requirePhoto: true
-    });
-});
+);
 
 // SHARED LOGIN LOGIC
 async function handleLogin(req, res) {
@@ -633,35 +651,19 @@ async function handleLogin(req, res) {
                 user.registeredAdminAt
             ).getTime();
 
-            const currentTime = Date.now();
-
             if (!Number.isFinite(registeredTime)) {
-                await logSecurity({
-                    event: "ADMIN_REGISTERED_INVALID_DATE",
-                    identifier: getIdentifier(user, loginValue),
-                    gmail: user.gmail || "",
-                    number: user.number || "",
-                    name: user.name || "",
-                    userId: user._id,
-                    ip,
-                    userAgent,
-                    message: "Admin registration date is invalid"
-                });
-
                 return res.status(403).json({
                     success: false,
                     message: "Account registration time is invalid. Please contact admin."
                 });
             }
 
-            const elapsedTime = currentTime - registeredTime;
+            const elapsedTime = Date.now() - registeredTime;
 
             if (elapsedTime < ADMIN_REGISTRATION_WAIT) {
-                const remainingMilliseconds =
-                    ADMIN_REGISTRATION_WAIT - elapsedTime;
-
                 const remainingHours = Math.ceil(
-                    remainingMilliseconds / (60 * 60 * 1000)
+                    (ADMIN_REGISTRATION_WAIT - elapsedTime) /
+                    (60 * 60 * 1000)
                 );
 
                 await logSecurity({
@@ -673,7 +675,7 @@ async function handleLogin(req, res) {
                     userId: user._id,
                     ip,
                     userAgent,
-                    message: "Admin registered account is waiting for 24 hours activation"
+                    message: "Admin registration is waiting for 24 hours activation"
                 });
 
                 return res.status(403).json({
@@ -684,8 +686,7 @@ async function handleLogin(req, res) {
                 });
             }
 
-            // Do not auto-activate blocked accounts
-            const activationResult = await users.updateOne(
+            await users.updateOne(
                 {
                     _id: user._id,
                     status: "REGISTERED_ADMIN",
@@ -703,28 +704,10 @@ async function handleLogin(req, res) {
                 }
             );
 
-            user = await users.findOne({
-                _id: user._id
-            });
-
-            await logSecurity({
-                event: activationResult.modifiedCount === 1
-                    ? "ADMIN_REGISTERED_AUTO_ACTIVATED"
-                    : "ADMIN_REGISTERED_ACTIVATION_CHECK",
-                identifier: getIdentifier(user, loginValue),
-                gmail: user?.gmail || "",
-                number: user?.number || "",
-                name: user?.name || "",
-                userId: user?._id,
-                ip,
-                userAgent,
-                message: activationResult.modifiedCount === 1
-                    ? "Admin registered account automatically activated after 24 hours"
-                    : "Account activation rechecked"
-            });
+            user = await users.findOne({ _id: user._id });
         }
 
-        // STATUS CHECK
+        // ACCOUNT STATUS CHECK
         if (!isAccountActive(user)) {
             await logSecurity({
                 event: "LOGIN_BLOCKED_INACTIVE_ACCOUNT",
@@ -745,25 +728,10 @@ async function handleLogin(req, res) {
         }
 
         // LOCK CHECK
-        if (
-            user.lockUntil &&
-            new Date(user.lockUntil) > new Date()
-        ) {
+        if (user.lockUntil && new Date(user.lockUntil) > new Date()) {
             const remainingSeconds = Math.ceil(
                 (new Date(user.lockUntil).getTime() - Date.now()) / 1000
             );
-
-            await logSecurity({
-                event: "LOGIN_BLOCKED_ACCOUNT_LOCKED",
-                identifier: getIdentifier(user, loginValue),
-                gmail: user.gmail || "",
-                number: user.number || "",
-                name: user.name || "",
-                userId: user._id,
-                ip,
-                userAgent,
-                message: "Login attempted while account was locked"
-            });
 
             return res.status(423).json({
                 success: false,
@@ -860,22 +828,6 @@ async function handleLogin(req, res) {
         );
 
         if (finalCheck.matchedCount !== 1) {
-            const latestUser = await users.findOne({
-                _id: user._id
-            });
-
-            await logSecurity({
-                event: "LOGIN_BLOCKED_INACTIVE_ACCOUNT",
-                identifier: getIdentifier(latestUser, loginValue),
-                gmail: latestUser?.gmail || user.gmail || "",
-                number: latestUser?.number || user.number || "",
-                name: latestUser?.name || user.name || "",
-                userId: user._id,
-                ip,
-                userAgent,
-                message: "Final account status verification failed"
-            });
-
             return res.status(403).json({
                 success: false,
                 message: "Your account is inactive or blocked. Please contact admin."
@@ -910,14 +862,14 @@ async function handleLogin(req, res) {
     }
 }
 
-// WEBSITE LOGIN - V2 CAPTCHA
+// WEBSITE LOGIN
 app.post("/api/login", loginLimiter, async (req, res) => {
-    const captchaValid = await verifyCaptcha(
+    const result = await verifyCaptcha(
         req.body.captchaToken,
         req.ip
     );
 
-    if (!captchaValid) {
+    if (!result.valid) {
         return res.status(400).json({
             success: false,
             message: "CAPTCHA verification failed. Please try again."
@@ -927,31 +879,22 @@ app.post("/api/login", loginLimiter, async (req, res) => {
     return handleLogin(req, res);
 });
 
-// ANDROID LOGIN - ENTERPRISE CAPTCHA
-app.post("/api/app/login", loginLimiter, async (req, res) => {
-    const captchaResult = await verifyAndroidCaptcha(
-        req.body.captchaToken,
-        req,
-        "login"
-    );
+// ANDROID LOGIN - V2 CHECKBOX TICKET
+app.post(
+    "/api/app/login",
+    loginLimiter,
+    async (req, res) => {
+        const valid = await consumeCaptchaTicket(
+            req,
+            res,
+            "login"
+        );
 
-    if (!captchaResult.valid) {
-        await logSecurity({
-            event: "ANDROID_CAPTCHA_FAILED",
-            identifier: String(req.body.identifier || "").trim(),
-            ip: req.ip,
-            userAgent: req.get("user-agent") || "",
-            message: captchaResult.reason || "Android CAPTCHA failed"
-        });
+        if (!valid) return;
 
-        return res.status(403).json({
-            success: false,
-            message: "Security verification failed. Please try again."
-        });
+        return handleLogin(req, res);
     }
-
-    return handleLogin(req, res);
-});
+);
 
 // FRONTEND FALLBACK
 app.get(/.*/, (req, res) => {
@@ -979,6 +922,7 @@ async function startServer() {
 
         users = db.collection("users");
         securityLogs = db.collection("security_logs");
+        captchaTickets = db.collection("captcha_tickets");
 
         await ensureIndex(
             users,
@@ -997,17 +941,21 @@ async function startServer() {
             { createdAt: -1 }
         );
 
-        console.log("MongoDB connected:", dbName);
+        // Automatically remove expired CAPTCHA tickets
+        await ensureIndex(
+            captchaTickets,
+            { expiresAt: 1 },
+            { expireAfterSeconds: 0 }
+        );
 
-        if (
-            !process.env.RECAPTCHA_PROJECT_ID ||
-            !process.env.RECAPTCHA_ENTERPRISE_API_KEY ||
-            !process.env.RECAPTCHA_ANDROID_SITE_KEY
-        ) {
-            console.warn(
-                "WARNING: Android reCAPTCHA settings are incomplete. Android registration and login will be rejected."
-            );
-        }
+        await ensureIndex(
+            captchaTickets,
+            { ticket: 1 },
+            { unique: true }
+        );
+
+        console.log("MongoDB connected:", dbName);
+        console.log("Google reCAPTCHA v2 enabled.");
 
         app.listen(PORT, () => {
             console.log(
