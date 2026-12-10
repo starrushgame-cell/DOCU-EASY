@@ -904,6 +904,7 @@ app.get(/.*/, (req, res) => {
 });
 
 // START SERVER
+
 async function startServer() {
     try {
         if (!process.env.MONGODB_URI) {
@@ -922,41 +923,77 @@ async function startServer() {
 
         users = db.collection("users");
         securityLogs = db.collection("security_logs");
+
+        // STEP 1: CREATE CAPTCHA COLLECTION FIRST
+        const existingCollections = await db.listCollections(
+            { name: "captcha_tickets" },
+            { nameOnly: true }
+        ).toArray();
+
+        if (existingCollections.length === 0) {
+            await db.createCollection("captcha_tickets");
+            console.log("captcha_tickets collection created");
+        } else {
+            console.log("captcha_tickets collection already exists");
+        }
+
+        // STEP 2: GET COLLECTION
         captchaTickets = db.collection("captcha_tickets");
 
+        // STEP 3: USERS INDEXES
         await ensureIndex(
             users,
             { gmail: 1 },
-            { unique: true }
+            {
+                unique: true,
+                name: "unique_gmail"
+            }
         );
 
         await ensureIndex(
             users,
             { number: 1 },
-            { unique: true }
+            {
+                unique: true,
+                name: "unique_number"
+            }
         );
 
+        // STEP 4: SECURITY LOG INDEX
         await ensureIndex(
             securityLogs,
-            { createdAt: -1 }
+            { createdAt: -1 },
+            {
+                name: "createdAt_-1"
+            }
         );
 
-        // Automatically remove expired CAPTCHA tickets
-        await ensureIndex(
-            captchaTickets,
-            { expiresAt: 1 },
-            { expireAfterSeconds: 0 }
-        );
-
+        // STEP 5: CAPTCHA UNIQUE TICKET INDEX
         await ensureIndex(
             captchaTickets,
             { ticket: 1 },
-            { unique: true }
+            {
+                unique: true,
+                name: "unique_captcha_ticket"
+            }
+        );
+
+        // STEP 6: CAPTCHA AUTOMATIC EXPIRY INDEX
+        await ensureIndex(
+            captchaTickets,
+            { expiresAt: 1 },
+            {
+                expireAfterSeconds: 0,
+                name: "captcha_ticket_expiry"
+            }
         );
 
         console.log("MongoDB connected:", dbName);
+        console.log("CAPTCHA tickets collection ready.");
+        console.log("CAPTCHA indexes ready.");
         console.log("Google reCAPTCHA v2 enabled.");
 
+        // STEP 7: START SERVER
         app.listen(PORT, () => {
             console.log(
                 `DOCU EASY USER SERVER running on port ${PORT}`
