@@ -15,6 +15,11 @@ app.use(express.json({ limit: "15mb" }));
 app.use(express.urlencoded({ extended: true, limit: "15mb" }));
 app.use(express.static(path.join(__dirname, "public")));
 
+if (!process.env.MONGODB_URI) {
+    console.error("MONGODB_URI is missing.");
+    process.exit(1);
+}
+
 const client = new MongoClient(process.env.MONGODB_URI);
 
 let db;
@@ -26,6 +31,9 @@ const LOCK_TIME = 3 * 60 * 1000;
 const ADMIN_REGISTRATION_WAIT = 24 * 60 * 60 * 1000;
 
 const ANDROID_PACKAGE_NAME = "com.example.docueasy";
+
+// Android photo limit: approximately 5 MB original image
+const MAX_ANDROID_PHOTO_LENGTH = 7 * 1024 * 1024;
 
 // RATE LIMIT
 const loginLimiter = rateLimit({
@@ -54,7 +62,9 @@ const registerLimiter = rateLimit({
 async function verifyCaptcha(token, ip) {
     const secret = process.env.RECAPTCHA_SECRET_KEY;
 
-    if (!secret || !token) return false;
+    if (!secret || !token || typeof token !== "string") {
+        return false;
+    }
 
     try {
         const response = await fetch(
@@ -67,12 +77,18 @@ async function verifyCaptcha(token, ip) {
                 body: new URLSearchParams({
                     secret,
                     response: token,
-                    remoteip: ip
+                    remoteip: ip || ""
                 })
             }
         );
 
-        if (!response.ok) return false;
+        if (!response.ok) {
+            console.error(
+                "Website CAPTCHA HTTP error:",
+                response.status
+            );
+            return false;
+        }
 
         const result = await response.json();
 
@@ -90,12 +106,38 @@ async function verifyAndroidCaptcha(token, req, expectedAction) {
     const apiKey = process.env.RECAPTCHA_ENTERPRISE_API_KEY;
     const siteKey = process.env.RECAPTCHA_ANDROID_SITE_KEY;
 
-    if (!projectId || !apiKey || !siteKey || !token) {
-        console.error("Android reCAPTCHA configuration is missing.");
+    if (
+        !projectId ||
+        !apiKey ||
+        !siteKey ||
+        !token ||
+        typeof token !== "string"
+    ) {
+        console.error(
+            "Android reCAPTCHA configuration or token is missing."
+        );
 
         return {
             valid: false,
             reason: "CONFIGURATION_MISSING"
+        };
+    }
+
+    // Validate score configuration
+    const minimumScore = Number(
+        process.env.RECAPTCHA_MIN_SCORE || 0.5
+    );
+
+    if (
+        !Number.isFinite(minimumScore) ||
+        minimumScore < 0 ||
+        minimumScore > 1
+    ) {
+        console.error("Invalid RECAPTCHA_MIN_SCORE configuration.");
+
+        return {
+            valid: false,
+            reason: "INVALID_SCORE_CONFIGURATION"
         };
     }
 
@@ -139,6 +181,7 @@ async function verifyAndroidCaptcha(token, req, expectedAction) {
         const properties = assessment.tokenProperties || {};
         const risk = assessment.riskAnalysis || {};
 
+        // TOKEN VALIDATION
         if (properties.valid !== true) {
             console.warn(
                 "Android CAPTCHA invalid:",
@@ -151,6 +194,7 @@ async function verifyAndroidCaptcha(token, req, expectedAction) {
             };
         }
 
+        // ANDROID PACKAGE VALIDATION
         if (
             properties.androidPackageName !== ANDROID_PACKAGE_NAME
         ) {
@@ -162,6 +206,7 @@ async function verifyAndroidCaptcha(token, req, expectedAction) {
             };
         }
 
+        // ACTION VALIDATION
         if (properties.action !== expectedAction) {
             console.warn(
                 "Android CAPTCHA action mismatch:",
@@ -176,17 +221,21 @@ async function verifyAndroidCaptcha(token, req, expectedAction) {
             };
         }
 
+        // SCORE VALIDATION
         const score = Number(risk.score);
-
-        const minimumScore = Number(
-            process.env.RECAPTCHA_MIN_SCORE || 0.5
-        );
 
         if (
             !Number.isFinite(score) ||
+            score < 0 ||
+            score > 1 ||
             score < minimumScore
         ) {
-            console.warn("Android CAPTCHA low score:", score);
+            console.warn(
+                "Android CAPTCHA score rejected:",
+                score,
+                "Minimum:",
+                minimumScore
+            );
 
             return {
                 valid: false,
@@ -194,6 +243,10 @@ async function verifyAndroidCaptcha(token, req, expectedAction) {
                 score
             };
         }
+
+        console.log(
+            `Android CAPTCHA verified: ${expectedAction}, score: ${score}`
+        );
 
         return {
             valid: true,
@@ -211,6 +264,22 @@ async function verifyAndroidCaptcha(token, req, expectedAction) {
             reason: "VERIFICATION_ERROR"
         };
     }
+}
+
+// ANDROID PHOTO VALIDATION
+function isValidAndroidPhoto(photo) {
+    if (
+        typeof photo !== "string" ||
+        photo.length === 0 ||
+        photo.length > MAX_ANDROID_PHOTO_LENGTH
+    ) {
+        return false;
+    }
+
+    const photoPattern =
+        /^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/]+={0,2}$/i;
+
+    return photoPattern.test(photo);
 }
 
 // HEALTH CHECK
@@ -323,7 +392,7 @@ async function ensureIndex(collection, keys, options = {}) {
 }
 
 // SHARED REGISTRATION LOGIC
-async function handleRegister(req, res) {
+async function handleRegister(req, res, options = {}) {
     try {
         const {
             name,
@@ -361,6 +430,16 @@ async function handleRegister(req, res) {
                 success: false,
                 message: "Enter a valid email address."
             });
+        }
+
+        // ANDROID PHOTO REQUIRED
+        if (options.requirePhoto === true) {
+            if (!isValidAndroidPhoto(finalPhoto)) {
+                return res.status(400).json({
+                    success: false,
+                    message: "A valid profile photo is required. Maximum photo size is 5 MB."
+                });
+            }
         }
 
         const existing = await users.findOne({
@@ -479,7 +558,8 @@ app.post("/api/app/register", registerLimiter, async (req, res) => {
             number: String(req.body.number || "").trim(),
             ip: req.ip,
             userAgent: req.get("user-agent") || "",
-            message: captchaResult.reason || "Android registration CAPTCHA failed"
+            message: captchaResult.reason ||
+                "Android registration CAPTCHA failed"
         });
 
         return res.status(403).json({
@@ -488,7 +568,10 @@ app.post("/api/app/register", registerLimiter, async (req, res) => {
         });
     }
 
-    return handleRegister(req, res);
+    // Android registration must include a valid profile photo
+    return handleRegister(req, res, {
+        requirePhoto: true
+    });
 });
 
 // SHARED LOGIN LOGIC
@@ -601,14 +684,16 @@ async function handleLogin(req, res) {
                 });
             }
 
+            // Do not auto-activate blocked accounts
             const activationResult = await users.updateOne(
                 {
                     _id: user._id,
                     status: "REGISTERED_ADMIN",
                     registeredAdminAt: user.registeredAdminAt,
-                    blocked: {
-                        $nin: [true, "true", "TRUE"]
-                    }
+                    $nor: [
+                        { blocked: true },
+                        { blocked: { $regex: /^true$/i } }
+                    ]
                 },
                 {
                     $set: {
