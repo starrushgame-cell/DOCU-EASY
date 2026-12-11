@@ -683,6 +683,7 @@ async function findDeletedAccount(number, gmail) {
 // SHARED REGISTER LOGIC
 // ==========================================
 
+
 async function handleRegister(req, res, options = {}) {
     try {
         const {
@@ -730,6 +731,10 @@ async function handleRegister(req, res, options = {}) {
             });
         }
 
+        // ======================================
+        // ANDROID PHOTO VALIDATION
+        // ======================================
+
         if (options.requirePhoto === true) {
             if (!isValidAndroidPhoto(finalPhoto)) {
                 return res.status(400).json({
@@ -739,7 +744,9 @@ async function handleRegister(req, res, options = {}) {
             }
         }
 
-        // Check duplicate main account.
+        // ======================================
+        // CHECK DUPLICATE MAIN ACCOUNT
+        // ======================================
 
         const existing = await users.findOne({
             $or: [
@@ -772,7 +779,9 @@ async function handleRegister(req, res, options = {}) {
             });
         }
 
-        // Backup database must be connected.
+        // ======================================
+        // BACKUP DATABASE CHECK
+        // ======================================
 
         if (!deletedUsers) {
             return res.status(503).json({
@@ -782,14 +791,18 @@ async function handleRegister(req, res, options = {}) {
             });
         }
 
-        // Check deleted account backup.
+        // ======================================
+        // FIND PREVIOUSLY DELETED ACCOUNT
+        // ======================================
 
         const deletedMatches = await findDeletedAccount(
             cleanNumber,
             cleanGmail
         );
 
-        // Multiple matches require admin review.
+        // ======================================
+        // MULTIPLE MATCHES = ADMIN REVIEW
+        // ======================================
 
         if (deletedMatches.length > 1) {
             await logSecurity({
@@ -810,22 +823,36 @@ async function handleRegister(req, res, options = {}) {
             });
         }
 
-        // Deleted account = RE_ACCOUNT.
-        // New account = ACTIVE.
-        // ACCOUNT_HOLD is not used here.
+        // ======================================
+        // ACCOUNT STATUS
+        //
+        // Deleted account = ACCOUNT_HOLD
+        // New account = ACTIVE
+        //
+        // ACCOUNT_HOLD = ADMIN CONTROLLED
+        // NO AUTOMATIC ACTIVATION
+        // ======================================
 
         const isDeletedAccount = deletedMatches.length === 1;
 
         const accountStatus = isDeletedAccount
-            ? "RE_ACCOUNT"
+            ? "ACCOUNT_HOLD"
             : "ACTIVE";
 
         const now = new Date();
+
+        // ======================================
+        // HASH PASSWORD
+        // ======================================
 
         const hashedPassword = await bcrypt.hash(
             String(finalPassword),
             12
         );
+
+        // ======================================
+        // CREATE NEW USER
+        // ======================================
 
         const newUser = {
             name: cleanName,
@@ -841,21 +868,21 @@ async function handleRegister(req, res, options = {}) {
             lockUntil: null,
 
             holdReason: isDeletedAccount
-                ? "Previously deleted account matched. Waiting period: 12 hours."
+                ? "Previously deleted account matched. Admin approval required."
                 : "",
 
-            createdAt: now,
-
-            ...(isDeletedAccount
-                ? { reAccountAt: now }
-                : {})
+            createdAt: now
         };
 
         const result = await users.insertOne(newUser);
 
+        // ======================================
+        // SECURITY LOG
+        // ======================================
+
         await logSecurity({
             event: isDeletedAccount
-                ? "REGISTER_RE_ACCOUNT"
+                ? "REGISTER_ACCOUNT_HOLD"
                 : "REGISTER_SUCCESS",
 
             identifier: getIdentifier(newUser),
@@ -867,23 +894,35 @@ async function handleRegister(req, res, options = {}) {
             userAgent: req.get("user-agent") || "",
 
             message: isDeletedAccount
-                ? "New RE_ACCOUNT created. It will become ACTIVE after 12 hours on a correct-password login attempt."
+                ? "Deleted account re-registered. ACCOUNT_HOLD requires manual admin activation."
                 : "New ACTIVE account registered successfully."
         });
+
+        // ======================================
+        // SAFE USER RESPONSE
+        // ======================================
 
         const savedUser = safeUser({
             ...newUser,
             _id: result.insertedId
         });
 
+        // ======================================
+        // DELETED ACCOUNT RESPONSE
+        // ======================================
+
         if (isDeletedAccount) {
             return res.status(201).json({
                 success: true,
-                status: "RE_ACCOUNT",
-                message: "Your account has been created. Please wait 12 hours before login.",
+                status: "ACCOUNT_HOLD",
+                message: "Your account is on HOLD. Please contact admin for activation.",
                 user: savedUser
             });
         }
+
+        // ======================================
+        // NEW ACCOUNT RESPONSE
+        // ======================================
 
         return res.status(201).json({
             success: true,
@@ -893,6 +932,7 @@ async function handleRegister(req, res, options = {}) {
         });
 
     } catch (error) {
+
         if (error.code === 11000) {
             return res.status(409).json({
                 success: false,
