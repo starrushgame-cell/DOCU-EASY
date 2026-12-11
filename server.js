@@ -239,6 +239,15 @@ async function logSecurity(data = {}) {
 async function activateTimedAccount(user) {
     if (!user) return false;
 
+    const currentStatus = String(user.status || "")
+        .trim()
+        .toUpperCase();
+
+    // ACCOUNT_HOLD can NEVER be auto-activated.
+    if (currentStatus === "ACCOUNT_HOLD") {
+        return false;
+    }
+
     const info = getTimedAccountInfo(user);
 
     if (!info || !info.ready) {
@@ -247,12 +256,22 @@ async function activateTimedAccount(user) {
 
     const status = info.status;
 
-    // Do not activate blocked accounts.
+    // Only RE_ACCOUNT and REGISTERED_ADMIN are allowed here.
+    if (
+        status !== "RE_ACCOUNT" &&
+        status !== "REGISTERED_ADMIN"
+    ) {
+        return false;
+    }
+
     const blocked = String(user.blocked)
         .trim()
         .toLowerCase();
 
-    if (blocked === "true") {
+    if (
+        blocked === "true" ||
+        status === "BLOCKED"
+    ) {
         return false;
     }
 
@@ -292,7 +311,6 @@ async function activateTimedAccount(user) {
 
     return true;
 }
-
 // ==========================================
 // GOOGLE RECAPTCHA V2
 // ==========================================
@@ -1015,15 +1033,22 @@ async function handleLogin(req, res) {
 
         const userIdentifier = getIdentifier(user);
 
-        // Blocked account check.
+        const currentStatus = String(user.status || "")
+            .trim()
+            .toUpperCase();
+
+        // ======================================
+        // BLOCKED ACCOUNT CHECK
+        // ======================================
 
         const blocked = String(user.blocked)
             .trim()
             .toLowerCase();
 
-        if (blocked === "true" ||
-            String(user.status || "").toUpperCase() === "BLOCKED") {
-
+        if (
+            blocked === "true" ||
+            currentStatus === "BLOCKED"
+        ) {
             await logSecurity({
                 event: "LOGIN_BLOCKED_ACCOUNT",
                 identifier: userIdentifier,
@@ -1043,7 +1068,34 @@ async function handleLogin(req, res) {
             });
         }
 
-        // Check active login lock.
+        // ======================================
+        // ACCOUNT HOLD CHECK
+        // ADMIN CONTROLLED - NO AUTO ACTIVATION
+        // ======================================
+
+        if (currentStatus === "ACCOUNT_HOLD") {
+            await logSecurity({
+                event: "LOGIN_ACCOUNT_HOLD",
+                identifier: userIdentifier,
+                gmail: user.gmail,
+                number: user.number,
+                name: user.name,
+                userId: user._id,
+                ip: req.ip,
+                userAgent: req.get("user-agent") || "",
+                message: "Login denied. Account is on ADMIN CONTROLLED HOLD."
+            });
+
+            return res.status(403).json({
+                success: false,
+                status: "ACCOUNT_HOLD",
+                message: "Your account is on HOLD. Please contact admin for activation."
+            });
+        }
+
+        // ======================================
+        // ACTIVE LOGIN LOCK CHECK
+        // ======================================
 
         if (user.lockUntil) {
             const lockUntil = new Date(user.lockUntil).getTime();
@@ -1080,7 +1132,9 @@ async function handleLogin(req, res) {
             user.lockUntil = null;
         }
 
-        // Verify password before any timed activation.
+        // ======================================
+        // PASSWORD VERIFICATION
+        // ======================================
 
         const passwordMatches = await bcrypt.compare(
             password,
@@ -1092,6 +1146,7 @@ async function handleLogin(req, res) {
             const attempts = previousAttempts + 1;
 
             const shouldLock = attempts >= LOCK_LIMIT;
+
             const newLockUntil = shouldLock
                 ? new Date(Date.now() + LOCK_TIME)
                 : null;
@@ -1143,7 +1198,9 @@ async function handleLogin(req, res) {
             });
         }
 
-        // Correct password: reset failed attempts.
+        // ======================================
+        // CORRECT PASSWORD: RESET ATTEMPTS
+        // ======================================
 
         await users.updateOne(
             { _id: user._id },
@@ -1155,36 +1212,10 @@ async function handleLogin(req, res) {
             }
         );
 
-        // ACCOUNT_HOLD remains separate.
-        // It is NOT automatically activated after 12 hours.
-
-        const currentStatus = String(user.status || "")
-            .trim()
-            .toUpperCase();
-
-        if (currentStatus === "ACCOUNT_HOLD") {
-            await logSecurity({
-                event: "LOGIN_ACCOUNT_HOLD",
-                identifier: userIdentifier,
-                gmail: user.gmail,
-                number: user.number,
-                name: user.name,
-                userId: user._id,
-                ip: req.ip,
-                userAgent: req.get("user-agent") || "",
-                message: "Correct password entered, but account remains on ACCOUNT_HOLD."
-            });
-
-            return res.status(403).json({
-                success: false,
-                status: "ACCOUNT_HOLD",
-                message: "Your account is on HOLD. Please contact admin for activation."
-            });
-        }
-
-        // RE_ACCOUNT = 12 hours.
-        // REGISTERED_ADMIN = 24 hours.
-        // Activation only after correct password.
+        // ======================================
+        // RE_ACCOUNT = 12 HOURS
+        // REGISTERED_ADMIN = 24 HOURS
+        // ======================================
 
         if (
             currentStatus === "RE_ACCOUNT" ||
@@ -1232,10 +1263,10 @@ async function handleLogin(req, res) {
             }
 
             // Time completed and password is correct.
+
             const activated = await activateTimedAccount(user);
 
             if (!activated) {
-                // Check whether another request already activated it.
                 const refreshed = await users.findOne({
                     _id: user._id
                 });
@@ -1249,7 +1280,6 @@ async function handleLogin(req, res) {
                 }
             }
 
-            // Reload updated user.
             const refreshedUser = await users.findOne({
                 _id: user._id
             });
@@ -1281,7 +1311,9 @@ async function handleLogin(req, res) {
             });
         }
 
-        // All other statuses except ACTIVE are denied.
+        // ======================================
+        // ALL OTHER NON-ACTIVE STATUSES DENIED
+        // ======================================
 
         if (!isAccountActive(user)) {
             await logSecurity({
@@ -1303,7 +1335,9 @@ async function handleLogin(req, res) {
             });
         }
 
-        // Normal ACTIVE account login.
+        // ======================================
+        // NORMAL ACTIVE ACCOUNT LOGIN
+        // ======================================
 
         const activeUser = await users.findOne({
             _id: user._id
