@@ -1,3 +1,4 @@
+
 const express = require("express");
 const path = require("path");
 const crypto = require("crypto");
@@ -21,12 +22,21 @@ if (!process.env.MONGODB_URI) {
     process.exit(1);
 }
 
+if (!process.env.DELETE_MONGODB_URI) {
+    console.error("DELETE_MONGODB_URI is missing.");
+    process.exit(1);
+}
+
 const client = new MongoClient(process.env.MONGODB_URI);
+const deleteClient = new MongoClient(process.env.DELETE_MONGODB_URI);
 
 let db;
 let users;
 let securityLogs;
 let captchaTickets;
+
+let deleteDb;
+let deletedUsers;
 
 const LOCK_LIMIT = 3;
 const LOCK_TIME = 3 * 60 * 1000;
@@ -39,6 +49,7 @@ const RECAPTCHA_HOSTNAME =
     process.env.RECAPTCHA_HOSTNAME || "docu-easy.onrender.com";
 
 // RATE LIMIT
+
 const loginLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
     limit: 30,
@@ -69,6 +80,7 @@ const captchaLimiter = rateLimit({
 });
 
 // HELPERS
+
 function validFlow(flow) {
     return flow === "login" || flow === "register";
 }
@@ -80,7 +92,12 @@ function validState(state) {
     );
 }
 
+function escapeRegex(value) {
+    return String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 // GOOGLE RECAPTCHA V2 VERIFICATION
+
 async function verifyCaptcha(token, ip) {
     const secret = process.env.RECAPTCHA_SECRET_KEY;
 
@@ -157,10 +174,10 @@ async function verifyCaptcha(token, ip) {
     }
 }
 
-// CREATE SHORT-LIVED CAPTCHA TICKET
+// CREATE CAPTCHA TICKET
+
 async function createCaptchaTicket(flow, state, ip) {
     const ticket = crypto.randomBytes(32).toString("hex");
-
     const now = new Date();
 
     await captchaTickets.insertOne({
@@ -177,7 +194,8 @@ async function createCaptchaTicket(flow, state, ip) {
     return ticket;
 }
 
-// CONSUME CAPTCHA TICKET - SINGLE USE
+// CONSUME CAPTCHA TICKET
+
 async function consumeCaptchaTicket(req, res, expectedFlow) {
     const ticket = req.body.captchaTicket;
     const state = req.body.captchaState;
@@ -227,6 +245,7 @@ async function consumeCaptchaTicket(req, res, expectedFlow) {
 }
 
 // ANDROID CAPTCHA PAGE
+
 app.get("/app-captcha", (req, res) => {
     const flow = String(req.query.flow || "");
     const state = String(req.query.state || "");
@@ -242,7 +261,8 @@ app.get("/app-captcha", (req, res) => {
     );
 });
 
-// GOOGLE CAPTCHA SUCCESS -> SERVER TICKET
+// GOOGLE CAPTCHA SUCCESS
+
 app.post(
     "/api/app/captcha/verify",
     captchaLimiter,
@@ -301,6 +321,7 @@ app.post(
 );
 
 // PHOTO VALIDATION
+
 function isValidAndroidPhoto(photo) {
     if (
         typeof photo !== "string" ||
@@ -317,15 +338,18 @@ function isValidAndroidPhoto(photo) {
 }
 
 // HEALTH CHECK
+
 app.get("/health", (req, res) => {
     res.json({
         success: true,
         message: "DOCU EASY USER SERVER is running",
-        database: db ? "connected" : "disconnected"
+        database: db ? "connected" : "disconnected",
+        deleteBackupDatabase: deleteDb ? "connected" : "disconnected"
     });
 });
 
 // SAFE USER RESPONSE
+
 function safeUser(user) {
     return {
         id: user._id.toString(),
@@ -333,6 +357,7 @@ function safeUser(user) {
         number: user.number,
         gmail: user.gmail,
         photo: user.photo || "",
+        status: user.status || "ACTIVE",
         createdAt: user.createdAt
     };
 }
@@ -361,6 +386,7 @@ function isAccountActive(user) {
 }
 
 // SECURITY LOG
+
 async function logSecurity(data = {}) {
     try {
         if (!securityLogs) {
@@ -389,6 +415,7 @@ async function logSecurity(data = {}) {
 }
 
 // INDEX CREATION
+
 async function ensureIndex(collection, keys, options = {}) {
     const indexes = await collection.indexes();
     const requestedKeys = Object.entries(keys);
@@ -423,7 +450,120 @@ async function ensureIndex(collection, keys, options = {}) {
     console.log("Index created:", keys);
 }
 
+// FIND DELETED ACCOUNT
+
+async function findDeletedAccount(number, gmail) {
+    if (!deletedUsers) {
+        throw new Error("Deleted users database is not connected.");
+    }
+
+    const matches = await deletedUsers.find({
+        $or: [
+            { number: String(number).trim() },
+            {
+                gmail: {
+                    $regex: "^" + escapeRegex(gmail) + "$",
+                    $options: "i"
+                }
+            }
+        ]
+    }).limit(3).toArray();
+
+    // Remove duplicate results referring to the same backup record.
+    const uniqueMatches = [];
+    const seen = new Set();
+
+    for (const item of matches) {
+        const key = item._id
+            ? String(item._id)
+            : JSON.stringify([
+                item.number || "",
+                String(item.gmail || "").toLowerCase()
+            ]);
+
+        if (!seen.has(key)) {
+            seen.add(key);
+            uniqueMatches.push(item);
+        }
+    }
+
+    return uniqueMatches;
+}
+
+// RESTORE DELETED ACCOUNT AS HOLD
+
+async function restoreDeletedAccount(req, res, backup, submittedName) {
+    const oldNumber = String(backup.number || "").trim();
+    const oldGmail = String(backup.gmail || "").trim().toLowerCase();
+
+    if (!oldNumber || !oldGmail || !backup.password) {
+        console.error("Deleted account backup is incomplete.");
+
+        return res.status(500).json({
+            success: false,
+            message: "Previous account backup is incomplete. Please contact admin."
+        });
+    }
+
+    // Keep original account details and password hash.
+    const restoredUser = { ...backup };
+
+    // Remove backup-specific MongoDB and migration fields.
+    delete restoredUser._id;
+    delete restoredUser.migrationKey;
+    delete restoredUser.migrationSource;
+    delete restoredUser.migratedAt;
+
+    restoredUser.name = String(
+        restoredUser.name || submittedName
+    ).trim();
+
+    restoredUser.number = oldNumber;
+    restoredUser.gmail = oldGmail;
+
+    restoredUser.photo = restoredUser.photo || "";
+
+    restoredUser.blocked = false;
+    restoredUser.status = "HOLD";
+
+    restoredUser.failedAttempts = 0;
+    restoredUser.lockUntil = null;
+
+    restoredUser.holdReason = "Previously deleted account";
+    restoredUser.restoredFromDeletedBackup = true;
+    restoredUser.restoredAt = new Date();
+
+    restoredUser.createdAt =
+        restoredUser.createdAt || new Date();
+
+    // Insert only the original account, never the new submitted password.
+    const result = await users.insertOne(restoredUser);
+
+    await logSecurity({
+        event: "REGISTER_HOLD_RESTORED",
+        identifier: getIdentifier(restoredUser),
+        gmail: restoredUser.gmail,
+        number: restoredUser.number,
+        name: restoredUser.name,
+        userId: result.insertedId,
+        ip: req.ip,
+        userAgent: req.get("user-agent") || "",
+        message: "Previously deleted account restored with HOLD status. Admin activation required."
+    });
+
+    return res.status(202).json({
+        success: true,
+        status: "HOLD",
+        message: "Your previous account was found. Your account is on HOLD and requires admin activation.",
+        user: safeUser({
+            ...restoredUser,
+            _id: result.insertedId
+        })
+    });
+}
+
 // SHARED REGISTRATION LOGIC
+
 async function handleRegister(req, res, options = {}) {
     try {
         const {
@@ -473,10 +613,17 @@ async function handleRegister(req, res, options = {}) {
             }
         }
 
+        // STEP 1: CHECK MAIN DATABASE
+
         const existing = await users.findOne({
             $or: [
                 { number: cleanNumber },
-                { gmail: cleanGmail }
+                {
+                    gmail: {
+                        $regex: "^" + escapeRegex(cleanGmail) + "$",
+                        $options: "i"
+                    }
+                }
             ]
         });
 
@@ -497,6 +644,43 @@ async function handleRegister(req, res, options = {}) {
                 message: "Number or Gmail already registered."
             });
         }
+
+        // STEP 2: CHECK SEPARATE DELETED USERS DATABASE
+
+        const deletedMatches = await findDeletedAccount(
+            cleanNumber,
+            cleanGmail
+        );
+
+        if (deletedMatches.length > 1) {
+            await logSecurity({
+                event: "REGISTER_DELETED_ACCOUNT_CONFLICT",
+                identifier: cleanGmail,
+                gmail: cleanGmail,
+                number: cleanNumber,
+                name: cleanName,
+                ip: req.ip,
+                userAgent: req.get("user-agent") || "",
+                message: "Multiple deleted account backups matched. Manual admin review required."
+            });
+
+            return res.status(409).json({
+                success: false,
+                status: "REVIEW_REQUIRED",
+                message: "Your details match multiple previous accounts. Please contact admin."
+            });
+        }
+
+        if (deletedMatches.length === 1) {
+            return await restoreDeletedAccount(
+                req,
+                res,
+                deletedMatches[0],
+                cleanName
+            );
+        }
+
+        // STEP 3: NO OLD ACCOUNT FOUND - CREATE NEW ACCOUNT
 
         const hashedPassword = await bcrypt.hash(
             String(finalPassword),
@@ -532,6 +716,7 @@ async function handleRegister(req, res, options = {}) {
 
         return res.status(201).json({
             success: true,
+            status: "ACTIVE",
             message: "Registration successful.",
             user: safeUser({
                 ...newUser,
@@ -551,12 +736,13 @@ async function handleRegister(req, res, options = {}) {
 
         return res.status(500).json({
             success: false,
-            message: "Registration failed."
+            message: "Registration failed. Please try again."
         });
     }
 }
 
 // WEBSITE REGISTER
+
 app.post("/api/register", registerLimiter, async (req, res) => {
     const result = await verifyCaptcha(
         req.body.captchaToken,
@@ -573,7 +759,8 @@ app.post("/api/register", registerLimiter, async (req, res) => {
     return handleRegister(req, res);
 });
 
-// ANDROID REGISTER - V2 CHECKBOX TICKET
+// ANDROID REGISTER
+
 app.post(
     "/api/app/register",
     registerLimiter,
@@ -593,6 +780,7 @@ app.post(
 );
 
 // SHARED LOGIN LOGIC
+
 async function handleLogin(req, res) {
     try {
         const {
@@ -646,6 +834,7 @@ async function handleLogin(req, res) {
         }
 
         // ADMIN AUTO ACTIVATION AFTER 24 HOURS
+
         if (user.status === "REGISTERED_ADMIN") {
             const registeredTime = new Date(
                 user.registeredAdminAt
@@ -708,6 +897,7 @@ async function handleLogin(req, res) {
         }
 
         // ACCOUNT STATUS CHECK
+
         if (!isAccountActive(user)) {
             await logSecurity({
                 event: "LOGIN_BLOCKED_INACTIVE_ACCOUNT",
@@ -718,16 +908,28 @@ async function handleLogin(req, res) {
                 userId: user._id,
                 ip,
                 userAgent,
-                message: "Login denied: account is blocked or inactive"
+                message: "Login denied: account is blocked, on hold or inactive"
             });
+
+            const status = String(user.status || "INACTIVE").toUpperCase();
+
+            if (status === "HOLD") {
+                return res.status(403).json({
+                    success: false,
+                    status: "HOLD",
+                    message: "Your account is on HOLD. Please contact admin for activation."
+                });
+            }
 
             return res.status(403).json({
                 success: false,
+                status,
                 message: "Your account is inactive or blocked. Please contact admin."
             });
         }
 
         // LOCK CHECK
+
         if (user.lockUntil && new Date(user.lockUntil) > new Date()) {
             const remainingSeconds = Math.ceil(
                 (new Date(user.lockUntil).getTime() - Date.now()) / 1000
@@ -742,6 +944,7 @@ async function handleLogin(req, res) {
         }
 
         // PASSWORD CHECK
+
         const validPassword = await bcrypt.compare(
             String(loginPassword),
             user.password
@@ -809,6 +1012,7 @@ async function handleLogin(req, res) {
         }
 
         // FINAL ACCOUNT STATUS CHECK
+
         const finalCheck = await users.updateOne(
             {
                 _id: user._id,
@@ -863,6 +1067,7 @@ async function handleLogin(req, res) {
 }
 
 // WEBSITE LOGIN
+
 app.post("/api/login", loginLimiter, async (req, res) => {
     const result = await verifyCaptcha(
         req.body.captchaToken,
@@ -879,7 +1084,8 @@ app.post("/api/login", loginLimiter, async (req, res) => {
     return handleLogin(req, res);
 });
 
-// ANDROID LOGIN - V2 CHECKBOX TICKET
+// ANDROID LOGIN
+
 app.post(
     "/api/app/login",
     loginLimiter,
@@ -897,6 +1103,7 @@ app.post(
 );
 
 // FRONTEND FALLBACK
+
 app.get(/.*/, (req, res) => {
     res.sendFile(
         path.join(__dirname, "public", "index.html")
@@ -907,15 +1114,13 @@ app.get(/.*/, (req, res) => {
 
 async function startServer() {
     try {
-        if (!process.env.MONGODB_URI) {
-            throw new Error("MONGODB_URI is missing.");
-        }
-
         if (!process.env.RECAPTCHA_SECRET_KEY) {
             throw new Error("RECAPTCHA_SECRET_KEY is missing.");
         }
 
         const dbName = process.env.DB_NAME || "docu_easy";
+
+        // CONNECT MAIN DATABASE
 
         await client.connect();
 
@@ -924,7 +1129,21 @@ async function startServer() {
         users = db.collection("users");
         securityLogs = db.collection("security_logs");
 
-        // STEP 1: CREATE CAPTCHA COLLECTION FIRST
+        console.log("MAIN MongoDB connected:", dbName);
+
+        // CONNECT SEPARATE DELETE BACKUP DATABASE
+
+        await deleteClient.connect();
+
+        deleteDb = deleteClient.db("delete_users");
+        deletedUsers = deleteDb.collection("delete_users");
+
+        console.log("DELETE BACKUP MongoDB connected.");
+        console.log("Delete Database: delete_users");
+        console.log("Delete Collection: delete_users");
+
+        // CAPTCHA COLLECTION
+
         const existingCollections = await db.listCollections(
             { name: "captcha_tickets" },
             { nameOnly: true }
@@ -937,10 +1156,10 @@ async function startServer() {
             console.log("captcha_tickets collection already exists");
         }
 
-        // STEP 2: GET COLLECTION
         captchaTickets = db.collection("captcha_tickets");
 
-        // STEP 3: USERS INDEXES
+        // USERS INDEXES
+
         await ensureIndex(
             users,
             { gmail: 1 },
@@ -959,7 +1178,8 @@ async function startServer() {
             }
         );
 
-        // STEP 4: SECURITY LOG INDEX
+        // SECURITY LOG INDEX
+
         await ensureIndex(
             securityLogs,
             { createdAt: -1 },
@@ -968,7 +1188,8 @@ async function startServer() {
             }
         );
 
-        // STEP 5: CAPTCHA UNIQUE TICKET INDEX
+        // CAPTCHA INDEXES
+
         await ensureIndex(
             captchaTickets,
             { ticket: 1 },
@@ -978,7 +1199,6 @@ async function startServer() {
             }
         );
 
-        // STEP 6: CAPTCHA AUTOMATIC EXPIRY INDEX
         await ensureIndex(
             captchaTickets,
             { expiresAt: 1 },
@@ -988,12 +1208,15 @@ async function startServer() {
             }
         );
 
-        console.log("MongoDB connected:", dbName);
-        console.log("CAPTCHA tickets collection ready.");
-        console.log("CAPTCHA indexes ready.");
-        console.log("Google reCAPTCHA v2 enabled.");
+        console.log("--------------------------------");
+        console.log("DOCU EASY USER SERVER READY");
+        console.log("Main Database: ENABLED");
+        console.log("Delete Backup Database: ENABLED");
+        console.log("Deleted Account HOLD: ENABLED");
+        console.log("Google reCAPTCHA v2: ENABLED");
+        console.log("Login Security: ENABLED");
+        console.log("--------------------------------");
 
-        // STEP 7: START SERVER
         app.listen(PORT, () => {
             console.log(
                 `DOCU EASY USER SERVER running on port ${PORT}`
