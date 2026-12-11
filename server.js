@@ -1,4 +1,3 @@
-
 const express = require("express");
 const path = require("path");
 const crypto = require("crypto");
@@ -15,28 +14,39 @@ app.set("trust proxy", 1);
 
 app.use(express.json({ limit: "15mb" }));
 app.use(express.urlencoded({ extended: true, limit: "15mb" }));
-app.use(express.static(path.join(__dirname, "public")));
+
+// index:false prevents Express from searching for public/index.html.
+app.use(express.static(path.join(__dirname, "public"), {
+    index: false
+}));
+
+// DATABASE CONFIGURATION
 
 if (!process.env.MONGODB_URI) {
     console.error("MONGODB_URI is missing.");
     process.exit(1);
 }
 
-if (!process.env.DELETE_MONGODB_URI) {
-    console.error("DELETE_MONGODB_URI is missing.");
-    process.exit(1);
-}
-
 const client = new MongoClient(process.env.MONGODB_URI);
-const deleteClient = new MongoClient(process.env.DELETE_MONGODB_URI);
+
+// DELETE_MONGODB_URI is optional for the USER SERVER.
+// Registration will remain disabled until this database is connected.
+const deleteClient = process.env.DELETE_MONGODB_URI
+    ? new MongoClient(process.env.DELETE_MONGODB_URI, {
+        family: 4,
+        tls: true,
+        serverSelectionTimeoutMS: 15000,
+        connectTimeoutMS: 15000
+    })
+    : null;
 
 let db;
 let users;
 let securityLogs;
 let captchaTickets;
 
-let deleteDb;
-let deletedUsers;
+let deleteDb = null;
+let deletedUsers = null;
 
 const LOCK_LIMIT = 3;
 const LOCK_TIME = 3 * 60 * 1000;
@@ -340,11 +350,29 @@ function isValidAndroidPhoto(photo) {
 // HEALTH CHECK
 
 app.get("/health", (req, res) => {
+    const mainConnected = Boolean(db && users);
+    const backupConnected = Boolean(deleteDb && deletedUsers);
+
+    res.status(mainConnected ? 200 : 503).json({
+        success: mainConnected,
+        message: "DOCU EASY USER SERVER is running",
+        database: mainConnected ? "connected" : "disconnected",
+        deleteBackupDatabase: backupConnected
+            ? "connected"
+            : "not_configured",
+        registration: backupConnected
+            ? "enabled"
+            : "disabled_until_backup_database_connected"
+    });
+});
+
+// ROOT PAGE
+
+app.get("/", (req, res) => {
     res.json({
         success: true,
         message: "DOCU EASY USER SERVER is running",
-        database: db ? "connected" : "disconnected",
-        deleteBackupDatabase: deleteDb ? "connected" : "disconnected"
+        health: "/health"
     });
 });
 
@@ -467,7 +495,7 @@ async function findDeletedAccount(number, gmail) {
                 }
             }
         ]
-    }).limit(3).toArray();
+    }).limit(10).toArray();
 
     // Remove duplicate results referring to the same backup record.
     const uniqueMatches = [];
@@ -505,7 +533,7 @@ async function restoreDeletedAccount(req, res, backup, submittedName) {
         });
     }
 
-    // Keep original account details and password hash.
+    // Keep original account details and original password hash.
     const restoredUser = { ...backup };
 
     // Remove backup-specific MongoDB and migration fields.
@@ -520,7 +548,6 @@ async function restoreDeletedAccount(req, res, backup, submittedName) {
 
     restoredUser.number = oldNumber;
     restoredUser.gmail = oldGmail;
-
     restoredUser.photo = restoredUser.photo || "";
 
     restoredUser.blocked = false;
@@ -536,7 +563,7 @@ async function restoreDeletedAccount(req, res, backup, submittedName) {
     restoredUser.createdAt =
         restoredUser.createdAt || new Date();
 
-    // Insert only the original account, never the new submitted password.
+    // Insert the original account, not the newly submitted password.
     const result = await users.insertOne(restoredUser);
 
     await logSecurity({
@@ -645,7 +672,18 @@ async function handleRegister(req, res, options = {}) {
             });
         }
 
-        // STEP 2: CHECK SEPARATE DELETED USERS DATABASE
+        // STEP 2: BACKUP DATABASE MUST BE CONNECTED.
+        // Never create a fresh ACTIVE account without checking old deleted accounts.
+
+        if (!deletedUsers) {
+            return res.status(503).json({
+                success: false,
+                status: "BACKUP_DATABASE_UNAVAILABLE",
+                message: "Registration is temporarily unavailable. Please try again later."
+            });
+        }
+
+        // STEP 3: CHECK SEPARATE DELETED USERS DATABASE
 
         const deletedMatches = await findDeletedAccount(
             cleanNumber,
@@ -680,7 +718,7 @@ async function handleRegister(req, res, options = {}) {
             );
         }
 
-        // STEP 3: NO OLD ACCOUNT FOUND - CREATE NEW ACCOUNT
+        // STEP 4: NO OLD ACCOUNT FOUND - CREATE NEW ACCOUNT
 
         const hashedPassword = await bcrypt.hash(
             String(finalPassword),
@@ -806,17 +844,19 @@ async function handleLogin(req, res) {
 
         const normalized = loginValue.toLowerCase();
 
-        let user = await users.findOne({
+        const user = await users.findOne({
             $or: [
                 { number: loginValue },
                 { gmail: normalized }
             ]
         });
 
+        let currentUser = user;
+
         const ip = req.ip;
         const userAgent = req.get("user-agent") || "";
 
-        if (!user) {
+        if (!currentUser) {
             await logSecurity({
                 event: "LOGIN_FAILED_UNKNOWN_ACCOUNT",
                 identifier: loginValue,
@@ -835,9 +875,9 @@ async function handleLogin(req, res) {
 
         // ADMIN AUTO ACTIVATION AFTER 24 HOURS
 
-        if (user.status === "REGISTERED_ADMIN") {
+        if (currentUser.status === "REGISTERED_ADMIN") {
             const registeredTime = new Date(
-                user.registeredAdminAt
+                currentUser.registeredAdminAt
             ).getTime();
 
             if (!Number.isFinite(registeredTime)) {
@@ -857,11 +897,11 @@ async function handleLogin(req, res) {
 
                 await logSecurity({
                     event: "ADMIN_REGISTERED_WAITING",
-                    identifier: getIdentifier(user, loginValue),
-                    gmail: user.gmail || "",
-                    number: user.number || "",
-                    name: user.name || "",
-                    userId: user._id,
+                    identifier: getIdentifier(currentUser, loginValue),
+                    gmail: currentUser.gmail || "",
+                    number: currentUser.number || "",
+                    name: currentUser.name || "",
+                    userId: currentUser._id,
                     ip,
                     userAgent,
                     message: "Admin registration is waiting for 24 hours activation"
@@ -877,9 +917,9 @@ async function handleLogin(req, res) {
 
             await users.updateOne(
                 {
-                    _id: user._id,
+                    _id: currentUser._id,
                     status: "REGISTERED_ADMIN",
-                    registeredAdminAt: user.registeredAdminAt,
+                    registeredAdminAt: currentUser.registeredAdminAt,
                     $nor: [
                         { blocked: true },
                         { blocked: { $regex: /^true$/i } }
@@ -893,25 +933,29 @@ async function handleLogin(req, res) {
                 }
             );
 
-            user = await users.findOne({ _id: user._id });
+            currentUser = await users.findOne({
+                _id: currentUser._id
+            });
         }
 
         // ACCOUNT STATUS CHECK
 
-        if (!isAccountActive(user)) {
+        if (!isAccountActive(currentUser)) {
             await logSecurity({
                 event: "LOGIN_BLOCKED_INACTIVE_ACCOUNT",
-                identifier: getIdentifier(user, loginValue),
-                gmail: user.gmail || "",
-                number: user.number || "",
-                name: user.name || "",
-                userId: user._id,
+                identifier: getIdentifier(currentUser, loginValue),
+                gmail: currentUser.gmail || "",
+                number: currentUser.number || "",
+                name: currentUser.name || "",
+                userId: currentUser._id,
                 ip,
                 userAgent,
                 message: "Login denied: account is blocked, on hold or inactive"
             });
 
-            const status = String(user.status || "INACTIVE").toUpperCase();
+            const status = String(
+                currentUser.status || "INACTIVE"
+            ).toUpperCase();
 
             if (status === "HOLD") {
                 return res.status(403).json({
@@ -930,15 +974,21 @@ async function handleLogin(req, res) {
 
         // LOCK CHECK
 
-        if (user.lockUntil && new Date(user.lockUntil) > new Date()) {
+        if (
+            currentUser.lockUntil &&
+            new Date(currentUser.lockUntil) > new Date()
+        ) {
             const remainingSeconds = Math.ceil(
-                (new Date(user.lockUntil).getTime() - Date.now()) / 1000
+                (
+                    new Date(currentUser.lockUntil).getTime() -
+                    Date.now()
+                ) / 1000
             );
 
             return res.status(423).json({
                 success: false,
                 message: "Account locked. Please wait 3 minutes.",
-                lockUntil: user.lockUntil,
+                lockUntil: currentUser.lockUntil,
                 remainingSeconds
             });
         }
@@ -947,11 +997,11 @@ async function handleLogin(req, res) {
 
         const validPassword = await bcrypt.compare(
             String(loginPassword),
-            user.password
+            currentUser.password
         );
 
         if (!validPassword) {
-            const attempts = (user.failedAttempts || 0) + 1;
+            const attempts = (currentUser.failedAttempts || 0) + 1;
             const isLocked = attempts >= LOCK_LIMIT;
 
             const update = isLocked
@@ -964,17 +1014,17 @@ async function handleLogin(req, res) {
                 };
 
             await users.updateOne(
-                { _id: user._id },
+                { _id: currentUser._id },
                 { $set: update }
             );
 
             await logSecurity({
                 event: "LOGIN_FAILED",
-                identifier: getIdentifier(user, loginValue),
-                gmail: user.gmail || "",
-                number: user.number || "",
-                name: user.name || "",
-                userId: user._id,
+                identifier: getIdentifier(currentUser, loginValue),
+                gmail: currentUser.gmail || "",
+                number: currentUser.number || "",
+                name: currentUser.name || "",
+                userId: currentUser._id,
                 ip,
                 userAgent,
                 attempts,
@@ -985,11 +1035,11 @@ async function handleLogin(req, res) {
             if (isLocked) {
                 await logSecurity({
                     event: "ACCOUNT_LOCKED",
-                    identifier: getIdentifier(user, loginValue),
-                    gmail: user.gmail || "",
-                    number: user.number || "",
-                    name: user.name || "",
-                    userId: user._id,
+                    identifier: getIdentifier(currentUser, loginValue),
+                    gmail: currentUser.gmail || "",
+                    number: currentUser.number || "",
+                    name: currentUser.name || "",
+                    userId: currentUser._id,
                     ip,
                     userAgent,
                     locked: true,
@@ -1015,7 +1065,7 @@ async function handleLogin(req, res) {
 
         const finalCheck = await users.updateOne(
             {
-                _id: user._id,
+                _id: currentUser._id,
                 status: "ACTIVE",
                 $nor: [
                     { blocked: true },
@@ -1040,11 +1090,11 @@ async function handleLogin(req, res) {
 
         await logSecurity({
             event: "LOGIN_SUCCESS",
-            identifier: getIdentifier(user, loginValue),
-            gmail: user.gmail || "",
-            number: user.number || "",
-            name: user.name || "",
-            userId: user._id,
+            identifier: getIdentifier(currentUser, loginValue),
+            gmail: currentUser.gmail || "",
+            number: currentUser.number || "",
+            name: currentUser.name || "",
+            userId: currentUser._id,
             ip,
             userAgent,
             message: "User login successful"
@@ -1053,7 +1103,7 @@ async function handleLogin(req, res) {
         return res.json({
             success: true,
             message: "Login successful.",
-            user: safeUser(user)
+            user: safeUser(currentUser)
         });
 
     } catch (error) {
@@ -1102,12 +1152,13 @@ app.post(
     }
 );
 
-// FRONTEND FALLBACK
+// UNKNOWN ROUTES
 
-app.get(/.*/, (req, res) => {
-    res.sendFile(
-        path.join(__dirname, "public", "app-captcha.html")
-    );
+app.use((req, res) => {
+    res.status(404).json({
+        success: false,
+        message: "Route not found."
+    });
 });
 
 // START SERVER
@@ -1131,16 +1182,42 @@ async function startServer() {
 
         console.log("MAIN MongoDB connected:", dbName);
 
-        // CONNECT SEPARATE DELETE BACKUP DATABASE
+        // CONNECT SEPARATE DELETE BACKUP DATABASE (OPTIONAL)
 
-        await deleteClient.connect();
+        if (deleteClient) {
+            try {
+                await deleteClient.connect();
 
-        deleteDb = deleteClient.db("delete_users");
-        deletedUsers = deleteDb.collection("delete_users");
+                deleteDb = deleteClient.db("delete_users");
+                deletedUsers = deleteDb.collection("delete_users");
 
-        console.log("DELETE BACKUP MongoDB connected.");
-        console.log("Delete Database: delete_users");
-        console.log("Delete Collection: delete_users");
+                console.log("DELETE BACKUP MongoDB connected.");
+                console.log("Delete Database: delete_users");
+                console.log("Delete Collection: delete_users");
+
+            } catch (backupError) {
+                deleteDb = null;
+                deletedUsers = null;
+
+                console.error(
+                    "DELETE BACKUP DATABASE CONNECTION FAILED:",
+                    backupError.message
+                );
+
+                console.error(
+                    "Server will continue, but registration will remain disabled."
+                );
+
+                try {
+                    await deleteClient.close();
+                } catch (_) {
+                    // Ignore close error.
+                }
+            }
+        } else {
+            console.warn("DELETE_MONGODB_URI is not configured.");
+            console.warn("Registration will remain disabled.");
+        }
 
         // CAPTCHA COLLECTION
 
@@ -1211,7 +1288,14 @@ async function startServer() {
         console.log("--------------------------------");
         console.log("DOCU EASY USER SERVER READY");
         console.log("Main Database: ENABLED");
-        console.log("Delete Backup Database: ENABLED");
+        console.log(
+            "Delete Backup Database:",
+            deletedUsers ? "ENABLED" : "DISABLED"
+        );
+        console.log(
+            "New Registration:",
+            deletedUsers ? "ENABLED" : "DISABLED"
+        );
         console.log("Deleted Account HOLD: ENABLED");
         console.log("Google reCAPTCHA v2: ENABLED");
         console.log("Login Security: ENABLED");
