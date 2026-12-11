@@ -544,11 +544,6 @@ async function findDeletedAccount(number, gmail) {
     return uniqueMatches;
 }
 
-// ==========================================
-// SHARED REGISTRATION LOGIC
-// ==========================================
-
-
 async function handleRegister(req, res, options = {}) {
     try {
         const {
@@ -660,6 +655,7 @@ async function handleRegister(req, res, options = {}) {
         );
 
         // MULTIPLE MATCHES: MANUAL REVIEW
+        // No account will be created in this case.
 
         if (deletedMatches.length > 1) {
             await logSecurity({
@@ -680,38 +676,24 @@ async function handleRegister(req, res, options = {}) {
             });
         }
 
-        // STEP 6: PREVIOUSLY DELETED ACCOUNT
-        // IMPORTANT:
-        // DO NOT INSERT ANY USER DATA.
-        // DO NOT RESTORE OLD ACCOUNT.
-        // DO NOT SAVE NEW PASSWORD OR PHOTO.
+        // STEP 6: DETERMINE NEW ACCOUNT STATUS
 
-        if (deletedMatches.length === 1) {
-            await logSecurity({
-                event: "REGISTER_DELETED_ACCOUNT_HOLD",
-                identifier: cleanGmail,
-                gmail: cleanGmail,
-                number: cleanNumber,
-                name: cleanName,
-                ip: req.ip,
-                userAgent: req.get("user-agent") || "",
-                message: "Registration denied. Previously deleted account matched. Admin approval required."
-            });
+        const isDeletedAccount = deletedMatches.length === 1;
 
-            return res.status(409).json({
-                success: false,
-                status: "ACCOUNT_HOLD",
-                message: "Your account is on HOLD. Please contact admin for activation."
-            });
-        }
+        const accountStatus = isDeletedAccount
+            ? "ACCOUNT_HOLD"
+            : "ACTIVE";
 
-        // STEP 7: NEVER-DELETED IDENTITY
-        // CREATE A BRAND-NEW ACTIVE ACCOUNT
+        // STEP 7: HASH NEW PASSWORD
 
         const hashedPassword = await bcrypt.hash(
             String(finalPassword),
             12
         );
+
+        // STEP 8: CREATE NEW ACCOUNT
+        // Deleted account match = ACCOUNT_HOLD
+        // New identity = ACTIVE
 
         const newUser = {
             name: cleanName,
@@ -721,19 +703,29 @@ async function handleRegister(req, res, options = {}) {
             photo: finalPhoto,
 
             blocked: false,
-            status: "ACTIVE",
+            status: accountStatus,
 
             failedAttempts: 0,
             lockUntil: null,
 
-            holdReason: "",
+            holdReason: isDeletedAccount
+                ? "Previously deleted account matched. Admin activation required."
+                : "",
+
             createdAt: new Date()
         };
 
+        // SAVE NEW ACCOUNT IN MAIN DATABASE
+
         const result = await users.insertOne(newUser);
 
+        // STEP 9: SECURITY LOG
+
         await logSecurity({
-            event: "REGISTER_SUCCESS",
+            event: isDeletedAccount
+                ? "REGISTER_DELETED_ACCOUNT_HOLD"
+                : "REGISTER_SUCCESS",
+
             identifier: getIdentifier(newUser),
             gmail: newUser.gmail,
             number: newUser.number,
@@ -741,8 +733,25 @@ async function handleRegister(req, res, options = {}) {
             userId: result.insertedId,
             ip: req.ip,
             userAgent: req.get("user-agent") || "",
-            message: "Brand-new user account registered successfully."
+
+            message: isDeletedAccount
+                ? "New account created successfully with ACCOUNT_HOLD status. Admin activation required."
+                : "New ACTIVE account registered successfully."
         });
+
+        // STEP 10: RESPONSE
+
+        if (isDeletedAccount) {
+            return res.status(201).json({
+                success: true,
+                status: "ACCOUNT_HOLD",
+                message: "Your new account has been created. Your account is on HOLD. Please contact admin for activation.",
+                user: safeUser({
+                    ...newUser,
+                    _id: result.insertedId
+                })
+            });
+        }
 
         return res.status(201).json({
             success: true,
@@ -771,7 +780,6 @@ async function handleRegister(req, res, options = {}) {
         });
     }
 }
-
 
 // ==========================================
 // WEBSITE REGISTER
@@ -1312,7 +1320,7 @@ async function startServer() {
         );
 
         console.log("New User Status: ACTIVE");
-        console.log("Deleted User Re-registration Status: ACCOUNT_HOLD");
+        console.log("Deleted User Re-registration: NEW ACCOUNT CREATED WITH ACCOUNT_HOLD");
         console.log("Old Account Restore: DISABLED");
         console.log("Google reCAPTCHA v2: ENABLED");
         console.log("Login Security: ENABLED");
