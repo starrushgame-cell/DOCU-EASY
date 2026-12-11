@@ -50,6 +50,7 @@ let deletedUsers = null;
 const LOCK_LIMIT = 3;
 const LOCK_TIME = 3 * 60 * 1000;
 const ADMIN_REGISTRATION_WAIT = 24 * 60 * 60 * 1000;
+const HOLD_ACCOUNT_TIME = 12 * 60 * 60 * 1000;
 
 const MAX_ANDROID_PHOTO_LENGTH = 7 * 1024 * 1024;
 const CAPTCHA_TICKET_LIFETIME = 3 * 60 * 1000;
