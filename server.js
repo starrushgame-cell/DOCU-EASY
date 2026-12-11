@@ -827,303 +827,216 @@ app.post(
 // SHARED LOGIN LOGIC
 // ==========================================
 
-async function handleLogin(req, res) {
+
+async function handleRegister(req, res, options = {}) {
     try {
         const {
-            identifier,
+            name,
             number,
             gmail,
             password,
-            Password
+            Password,
+            photo,
+            Photo
         } = req.body;
 
-        const loginValue = String(
-            identifier || number || gmail || ""
-        ).trim();
+        const finalPassword = password || Password;
+        const finalPhoto = photo || Photo || "";
 
-        const loginPassword = password || Password;
+        // STEP 1: REQUIRED FIELD VALIDATION
 
-        if (!loginValue || !loginPassword) {
+        if (!name || !number || !gmail || !finalPassword) {
             return res.status(400).json({
                 success: false,
-                message: "Enter your login details."
+                message: "All required fields must be filled."
             });
         }
 
-        const normalized = loginValue.toLowerCase();
+        if (String(finalPassword).length < 6) {
+            return res.status(400).json({
+                success: false,
+                message: "Password must be at least 6 characters."
+            });
+        }
 
-        const user = await users.findOne({
+        const cleanName = String(name).trim();
+        const cleanNumber = String(number).trim();
+        const cleanGmail = String(gmail).trim().toLowerCase();
+
+        if (!cleanName || !cleanNumber) {
+            return res.status(400).json({
+                success: false,
+                message: "Enter valid name and number."
+            });
+        }
+
+        if (!/^\S+@\S+\.\S+$/.test(cleanGmail)) {
+            return res.status(400).json({
+                success: false,
+                message: "Enter a valid email address."
+            });
+        }
+
+        // STEP 2: ANDROID PHOTO VALIDATION
+
+        if (options.requirePhoto === true) {
+            if (!isValidAndroidPhoto(finalPhoto)) {
+                return res.status(400).json({
+                    success: false,
+                    message: "A valid profile photo is required. Maximum photo size is 5 MB."
+                });
+            }
+        }
+
+        // STEP 3: CHECK MAIN DATABASE DUPLICATES
+
+        const existing = await users.findOne({
             $or: [
-                { number: loginValue },
-                { gmail: normalized }
+                { number: cleanNumber },
+                {
+                    gmail: {
+                        $regex: "^" + escapeRegex(cleanGmail) + "$",
+                        $options: "i"
+                    }
+                }
             ]
         });
 
-        let currentUser = user;
-
-        const ip = req.ip;
-        const userAgent = req.get("user-agent") || "";
-
-        if (!currentUser) {
+        if (existing) {
             await logSecurity({
-                event: "LOGIN_FAILED_UNKNOWN_ACCOUNT",
-                identifier: loginValue,
-                gmail: loginValue.includes("@") ? normalized : "",
-                number: loginValue.includes("@") ? "" : loginValue,
-                ip,
-                userAgent,
-                message: "Login attempted with unknown account"
+                event: "REGISTER_FAILED_DUPLICATE",
+                identifier: cleanGmail,
+                gmail: cleanGmail,
+                number: cleanNumber,
+                name: cleanName,
+                ip: req.ip,
+                userAgent: req.get("user-agent") || "",
+                message: "Number or Gmail already registered."
             });
 
-            return res.status(401).json({
+            return res.status(409).json({
                 success: false,
-                message: "Invalid login details."
+                status: "DUPLICATE_ACCOUNT",
+                message: "Number or Gmail already registered."
             });
         }
 
-        // ADMIN AUTO ACTIVATION AFTER 24 HOURS
+        // STEP 4: BACKUP DATABASE CHECK
 
-        if (currentUser.status === "REGISTERED_ADMIN") {
-            const registeredTime = new Date(
-                currentUser.registeredAdminAt
-            ).getTime();
-
-            if (!Number.isFinite(registeredTime)) {
-                return res.status(403).json({
-                    success: false,
-                    message: "Account registration time is invalid. Please contact admin."
-                });
-            }
-
-            const elapsedTime = Date.now() - registeredTime;
-
-            if (elapsedTime < ADMIN_REGISTRATION_WAIT) {
-                const remainingHours = Math.ceil(
-                    (ADMIN_REGISTRATION_WAIT - elapsedTime) /
-                    (60 * 60 * 1000)
-                );
-
-                await logSecurity({
-                    event: "ADMIN_REGISTERED_WAITING",
-                    identifier: getIdentifier(currentUser, loginValue),
-                    gmail: currentUser.gmail || "",
-                    number: currentUser.number || "",
-                    name: currentUser.name || "",
-                    userId: currentUser._id,
-                    ip,
-                    userAgent,
-                    message: "Admin registration is waiting for 24 hours activation"
-                });
-
-                return res.status(403).json({
-                    success: false,
-                    message: "Your account is waiting for activation. Please try again after 24 hours.",
-                    status: "REGISTERED_ADMIN",
-                    remainingHours
-                });
-            }
-
-            await users.updateOne(
-                {
-                    _id: currentUser._id,
-                    status: "REGISTERED_ADMIN",
-                    registeredAdminAt: currentUser.registeredAdminAt,
-                    $nor: [
-                        { blocked: true },
-                        { blocked: { $regex: /^true$/i } }
-                    ]
-                },
-                {
-                    $set: {
-                        status: "ACTIVE",
-                        activatedAt: new Date()
-                    }
-                }
-            );
-
-            currentUser = await users.findOne({
-                _id: currentUser._id
-            });
-        }
-
-        // ACCOUNT STATUS CHECK
-
-        if (!isAccountActive(currentUser)) {
-            await logSecurity({
-                event: "LOGIN_BLOCKED_INACTIVE_ACCOUNT",
-                identifier: getIdentifier(currentUser, loginValue),
-                gmail: currentUser.gmail || "",
-                number: currentUser.number || "",
-                name: currentUser.name || "",
-                userId: currentUser._id,
-                ip,
-                userAgent,
-                message: "Login denied: account is on hold, blocked or inactive"
-            });
-
-            const status = String(
-                currentUser.status || "INACTIVE"
-            ).trim().toUpperCase();
-
-            if (
-                status === "ACCOUNT_HOLD" ||
-                status === "HOLD"
-            ) {
-                return res.status(403).json({
-                    success: false,
-                    status: "ACCOUNT_HOLD",
-                    message: "ACCOUNT_HOLD"
-                });
-            }
-
-            return res.status(403).json({
+        if (!deletedUsers) {
+            return res.status(503).json({
                 success: false,
-                status,
-                message: "Your account is inactive or blocked. Please contact admin."
+                status: "BACKUP_DATABASE_UNAVAILABLE",
+                message: "Registration is temporarily unavailable. Please try again later."
             });
         }
 
-        // LOCK CHECK
+        // STEP 5: CHECK DELETED ACCOUNT BACKUP
 
-        if (
-            currentUser.lockUntil &&
-            new Date(currentUser.lockUntil) > new Date()
-        ) {
-            const remainingSeconds = Math.ceil(
-                (
-                    new Date(currentUser.lockUntil).getTime() -
-                    Date.now()
-                ) / 1000
-            );
-
-            return res.status(423).json({
-                success: false,
-                message: "Account locked. Please wait 3 minutes.",
-                lockUntil: currentUser.lockUntil,
-                remainingSeconds
-            });
-        }
-
-        // PASSWORD CHECK
-
-        const validPassword = await bcrypt.compare(
-            String(loginPassword),
-            currentUser.password
+        const deletedMatches = await findDeletedAccount(
+            cleanNumber,
+            cleanGmail
         );
 
-        if (!validPassword) {
-            const attempts = (currentUser.failedAttempts || 0) + 1;
-            const isLocked = attempts >= LOCK_LIMIT;
+        // ANY MATCH = ACCOUNT HOLD
+        // Even multiple deleted records will create a new HOLD account.
 
-            const update = isLocked
-                ? {
-                    failedAttempts: 0,
-                    lockUntil: new Date(Date.now() + LOCK_TIME)
-                }
-                : {
-                    failedAttempts: attempts
-                };
+        const isDeletedAccount = deletedMatches.length > 0;
 
-            await users.updateOne(
-                { _id: currentUser._id },
-                { $set: update }
-            );
+        const accountStatus = isDeletedAccount
+            ? "ACCOUNT_HOLD"
+            : "ACTIVE";
 
-            await logSecurity({
-                event: "LOGIN_FAILED",
-                identifier: getIdentifier(currentUser, loginValue),
-                gmail: currentUser.gmail || "",
-                number: currentUser.number || "",
-                name: currentUser.name || "",
-                userId: currentUser._id,
-                ip,
-                userAgent,
-                attempts,
-                locked: isLocked,
-                message: "Incorrect password"
-            });
+        // STEP 6: HASH NEW PASSWORD
 
-            if (isLocked) {
-                await logSecurity({
-                    event: "ACCOUNT_LOCKED",
-                    identifier: getIdentifier(currentUser, loginValue),
-                    gmail: currentUser.gmail || "",
-                    number: currentUser.number || "",
-                    name: currentUser.name || "",
-                    userId: currentUser._id,
-                    ip,
-                    userAgent,
-                    locked: true,
-                    message: "Account locked after 3 incorrect passwords"
-                });
-
-                return res.status(423).json({
-                    success: false,
-                    message: "3 wrong passwords. Account locked for 3 minutes.",
-                    lockUntil: update.lockUntil,
-                    remainingSeconds: 180
-                });
-            }
-
-            return res.status(401).json({
-                success: false,
-                message: "Invalid login details.",
-                attemptsRemaining: LOCK_LIMIT - attempts
-            });
-        }
-
-        // FINAL ACCOUNT STATUS CHECK
-
-        const finalCheck = await users.updateOne(
-            {
-                _id: currentUser._id,
-                status: "ACTIVE",
-                $nor: [
-                    { blocked: true },
-                    { blocked: { $regex: /^true$/i } }
-                ]
-            },
-            {
-                $set: {
-                    failedAttempts: 0,
-                    lockUntil: null,
-                    lastLogin: new Date()
-                }
-            }
+        const hashedPassword = await bcrypt.hash(
+            String(finalPassword),
+            12
         );
 
-        if (finalCheck.matchedCount !== 1) {
-            return res.status(403).json({
-                success: false,
-                status: String(currentUser.status || "INACTIVE").toUpperCase(),
-                message: "Your account is inactive or blocked. Please contact admin."
-            });
-        }
+        // STEP 7: CREATE NEW USER DATA
+
+        const newUser = {
+            name: cleanName,
+            number: cleanNumber,
+            gmail: cleanGmail,
+            password: hashedPassword,
+            photo: finalPhoto,
+
+            blocked: false,
+            status: accountStatus,
+
+            failedAttempts: 0,
+            lockUntil: null,
+
+            holdReason: isDeletedAccount
+                ? "Previously deleted account matched. Admin activation required."
+                : "",
+
+            createdAt: new Date()
+        };
+
+        // STEP 8: SAVE NEW ACCOUNT IN MAIN DATABASE
+
+        const result = await users.insertOne(newUser);
+
+        // STEP 9: SECURITY LOG
 
         await logSecurity({
-            event: "LOGIN_SUCCESS",
-            identifier: getIdentifier(currentUser, loginValue),
-            gmail: currentUser.gmail || "",
-            number: currentUser.number || "",
-            name: currentUser.name || "",
-            userId: currentUser._id,
-            ip,
-            userAgent,
-            message: "User login successful"
+            event: isDeletedAccount
+                ? "REGISTER_DELETED_ACCOUNT_HOLD"
+                : "REGISTER_SUCCESS",
+
+            identifier: getIdentifier(newUser),
+            gmail: newUser.gmail,
+            number: newUser.number,
+            name: newUser.name,
+            userId: result.insertedId,
+            ip: req.ip,
+            userAgent: req.get("user-agent") || "",
+
+            message: isDeletedAccount
+                ? "New account saved with ACCOUNT_HOLD status. Admin activation required."
+                : "New ACTIVE account registered successfully."
         });
 
-        return res.json({
+        // STEP 10: RESPONSE
+
+        const savedUser = safeUser({
+            ...newUser,
+            _id: result.insertedId
+        });
+
+        if (isDeletedAccount) {
+            return res.status(201).json({
+                success: true,
+                status: "ACCOUNT_HOLD",
+                message: "Your new account has been created. Your account is on HOLD. Please contact admin for activation.",
+                user: savedUser
+            });
+        }
+
+        return res.status(201).json({
             success: true,
-            message: "Login successful.",
-            user: safeUser(currentUser)
+            status: "ACTIVE",
+            message: "Registration successful.",
+            user: savedUser
         });
 
     } catch (error) {
-        console.error("Login error:", error);
+        if (error.code === 11000) {
+            return res.status(409).json({
+                success: false,
+                status: "DUPLICATE_ACCOUNT",
+                message: "Number or Gmail already registered."
+            });
+        }
+
+        console.error("Register error:", error);
 
         return res.status(500).json({
             success: false,
-            message: "Login failed. Please try again."
+            message: "Registration failed. Please try again."
         });
     }
 }
