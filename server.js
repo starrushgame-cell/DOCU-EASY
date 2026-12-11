@@ -548,6 +548,7 @@ async function findDeletedAccount(number, gmail) {
 // SHARED REGISTRATION LOGIC
 // ==========================================
 
+
 async function handleRegister(req, res, options = {}) {
     try {
         const {
@@ -562,6 +563,8 @@ async function handleRegister(req, res, options = {}) {
 
         const finalPassword = password || Password;
         const finalPhoto = photo || Photo || "";
+
+        // STEP 1: REQUIRED FIELD VALIDATION
 
         if (!name || !number || !gmail || !finalPassword) {
             return res.status(400).json({
@@ -595,6 +598,8 @@ async function handleRegister(req, res, options = {}) {
             });
         }
 
+        // STEP 2: ANDROID PHOTO VALIDATION
+
         if (options.requirePhoto === true) {
             if (!isValidAndroidPhoto(finalPhoto)) {
                 return res.status(400).json({
@@ -604,7 +609,7 @@ async function handleRegister(req, res, options = {}) {
             }
         }
 
-        // STEP 1: CHECK MAIN DATABASE DUPLICATES
+        // STEP 3: CHECK MAIN DATABASE DUPLICATES
 
         const existing = await users.findOne({
             $or: [
@@ -627,17 +632,17 @@ async function handleRegister(req, res, options = {}) {
                 name: cleanName,
                 ip: req.ip,
                 userAgent: req.get("user-agent") || "",
-                message: "Number or Gmail already registered"
+                message: "Number or Gmail already registered."
             });
 
             return res.status(409).json({
                 success: false,
+                status: "DUPLICATE_ACCOUNT",
                 message: "Number or Gmail already registered."
             });
         }
 
-        // STEP 2: BACKUP DATABASE MUST BE CONNECTED
-        // Needed to identify previously deleted accounts.
+        // STEP 4: BACKUP DATABASE CONNECTION CHECK
 
         if (!deletedUsers) {
             return res.status(503).json({
@@ -647,14 +652,14 @@ async function handleRegister(req, res, options = {}) {
             });
         }
 
-        // STEP 3: CHECK DELETED BACKUP
-        // Only use the backup to identify the account.
-        // NEVER restore old data or old password.
+        // STEP 5: CHECK DELETED ACCOUNT BACKUP
 
         const deletedMatches = await findDeletedAccount(
             cleanNumber,
             cleanGmail
         );
+
+        // MULTIPLE MATCHES: MANUAL REVIEW
 
         if (deletedMatches.length > 1) {
             await logSecurity({
@@ -675,17 +680,33 @@ async function handleRegister(req, res, options = {}) {
             });
         }
 
-        // STEP 4: DECIDE STATUS
+        // STEP 6: PREVIOUSLY DELETED ACCOUNT
+        // IMPORTANT:
+        // DO NOT INSERT ANY USER DATA.
+        // DO NOT RESTORE OLD ACCOUNT.
+        // DO NOT SAVE NEW PASSWORD OR PHOTO.
 
-        const isDeletedAccount = deletedMatches.length === 1;
+        if (deletedMatches.length === 1) {
+            await logSecurity({
+                event: "REGISTER_DELETED_ACCOUNT_HOLD",
+                identifier: cleanGmail,
+                gmail: cleanGmail,
+                number: cleanNumber,
+                name: cleanName,
+                ip: req.ip,
+                userAgent: req.get("user-agent") || "",
+                message: "Registration denied. Previously deleted account matched. Admin approval required."
+            });
 
-        const accountStatus = isDeletedAccount
-            ? "ACCOUNT_HOLD"
-            : "ACTIVE";
+            return res.status(409).json({
+                success: false,
+                status: "ACCOUNT_HOLD",
+                message: "Your account is on HOLD. Please contact admin for activation."
+            });
+        }
 
-        // STEP 5: CREATE A BRAND-NEW ACCOUNT
-        // New submitted name, number, Gmail, password and photo.
-        // No old backup information is copied.
+        // STEP 7: NEVER-DELETED IDENTITY
+        // CREATE A BRAND-NEW ACTIVE ACCOUNT
 
         const hashedPassword = await bcrypt.hash(
             String(finalPassword),
@@ -700,25 +721,19 @@ async function handleRegister(req, res, options = {}) {
             photo: finalPhoto,
 
             blocked: false,
-            status: accountStatus,
+            status: "ACTIVE",
 
             failedAttempts: 0,
             lockUntil: null,
 
-            holdReason: isDeletedAccount
-                ? "Previously deleted account - waiting for admin approval"
-                : "",
-
+            holdReason: "",
             createdAt: new Date()
         };
 
         const result = await users.insertOne(newUser);
 
         await logSecurity({
-            event: isDeletedAccount
-                ? "REGISTER_DELETED_ACCOUNT_HOLD"
-                : "REGISTER_SUCCESS",
-
+            event: "REGISTER_SUCCESS",
             identifier: getIdentifier(newUser),
             gmail: newUser.gmail,
             number: newUser.number,
@@ -726,20 +741,13 @@ async function handleRegister(req, res, options = {}) {
             userId: result.insertedId,
             ip: req.ip,
             userAgent: req.get("user-agent") || "",
-
-            message: isDeletedAccount
-                ? "New account created with ACCOUNT_HOLD because matching deleted account was found in backup."
-                : "Brand-new user account registered successfully."
+            message: "Brand-new user account registered successfully."
         });
 
         return res.status(201).json({
             success: true,
-            status: accountStatus,
-
-            message: isDeletedAccount
-                ? "Your account is on HOLD. Please wait for admin approval."
-                : "Registration successful.",
-
+            status: "ACTIVE",
+            message: "Registration successful.",
             user: safeUser({
                 ...newUser,
                 _id: result.insertedId
@@ -750,6 +758,7 @@ async function handleRegister(req, res, options = {}) {
         if (error.code === 11000) {
             return res.status(409).json({
                 success: false,
+                status: "DUPLICATE_ACCOUNT",
                 message: "Number or Gmail already registered."
             });
         }
@@ -762,6 +771,7 @@ async function handleRegister(req, res, options = {}) {
         });
     }
 }
+
 
 // ==========================================
 // WEBSITE REGISTER
