@@ -198,31 +198,38 @@ async function requireAppUser(req, res, next) {
     }
 }
 
-function getMailer() {
-    if (
-        !process.env.SMTP_HOST ||
-        !process.env.SMTP_USER ||
-        !process.env.SMTP_PASS
-    ) {
-        throw new Error("SMTP configuration is incomplete.");
+async function sendBrevoEmail(email, subject, message) {
+    if (!process.env.BREVO_API_KEY || !process.env.BREVO_SENDER_EMAIL) {
+        throw new Error("Brevo configuration is incomplete.");
     }
 
-    return nodemailer.createTransport({
-        host: process.env.SMTP_HOST,
-        port: Number(process.env.SMTP_PORT || 465),
-        secure: Number(process.env.SMTP_PORT || 465) === 465,
-        auth: {
-            user: process.env.SMTP_USER,
-            pass: process.env.SMTP_PASS
-        }
+    const response = await fetch("https://api.brevo.com/v3/smtp/email", {
+        method: "POST",
+        headers: {
+            "accept": "application/json",
+            "api-key": process.env.BREVO_API_KEY,
+            "content-type": "application/json"
+        },
+        body: JSON.stringify({
+            sender: {
+                name: "DOCU EASY Security",
+                email: process.env.BREVO_SENDER_EMAIL
+            },
+            to: [{ email }],
+            subject,
+            textContent: message
+        }),
+        signal: AbortSignal.timeout(20000)
     });
-}
 
-function hashProfileOtp(code) {
-    return crypto
-        .createHmac("sha256", PROFILE_TOKEN_SECRET)
-        .update(String(code))
-        .digest("hex");
+    if (!response.ok) {
+        const errorText = await response.text();
+        throw new Error(
+            `Brevo API failed (${response.status}): ${errorText.slice(0, 400)}`
+        );
+    }
+
+    return true;
 }
 
 async function sendProfileOtp(email, code, purpose) {
@@ -234,14 +241,8 @@ async function sendProfileOtp(email, code, purpose) {
         ? `Your DOCU EASY Gmail change verification code is: ${code}\n\nThis code expires in 5 minutes. Do not share it with anyone.`
         : `Your DOCU EASY password change verification code is: ${code}\n\nThis code expires in 5 minutes. Do not share it with anyone.`;
 
-    await getMailer().sendMail({
-        from: `"DOCU EASY Security" <${process.env.SMTP_USER}>`,
-        to: email,
-        subject,
-        text: message
-    });
+    await sendBrevoEmail(email, subject, message);
 }
-
 async function getApproximateLocation(ip) {
     try {
         const cleanIp = String(ip || "").replace(/^::ffff:/, "");
@@ -285,27 +286,27 @@ async function sendProfileSecurityAlert(email, title, req, changedDetail) {
         const device = String(req.get("user-agent") || "Unknown device");
         const location = await getApproximateLocation(ip);
 
-        await getMailer().sendMail({
-            from: `"DOCU EASY Security" <${process.env.SMTP_USER}>`,
-            to: email,
-            subject: `DOCU EASY Security Alert: ${title}`,
-            text:
-                `A security-related change was made to your DOCU EASY account.\n\n` +
-                `Change: ${title}\n` +
-                `${changedDetail}\n` +
-                `Date: ${new Date().toISOString()}\n` +
-                `Device: ${device}\n` +
-                `Approximate location: ${location}\n` +
-                `IP address: ${ip || "Unavailable"}\n\n` +
-                `If you did not make this change, contact DOCU EASY support immediately.\n\n` +
-                `Your password and verification code are never included in this alert.`
-        });
+        const message =
+            `A security-related change was made to your DOCU EASY account.\n\n` +
+            `Change: ${title}\n` +
+            `${changedDetail}\n` +
+            `Date: ${new Date().toISOString()}\n` +
+            `Device: ${device}\n` +
+            `Approximate location: ${location}\n` +
+            `IP address: ${ip || "Unavailable"}\n\n` +
+            `If you did not make this change, contact DOCU EASY support immediately.\n\n` +
+            `Your password and verification code are never included in this alert.`;
+
+        await sendBrevoEmail(
+            email,
+            `DOCU EASY Security Alert: ${title}`,
+            message
+        );
 
     } catch (error) {
         console.error("Security alert email error:", error.message);
     }
 }
-
 // ==========================================
 // RATE LIMIT
 // ==========================================
