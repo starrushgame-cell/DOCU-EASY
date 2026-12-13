@@ -1,5 +1,4 @@
 const express = require("express");
-const googleAuthClient = new OAuth2Client();
 const path = require("path");
 const crypto = require("crypto");
 const bcrypt = require("bcryptjs");
@@ -10,6 +9,7 @@ const { OAuth2Client } = require("google-auth-library");
 require("dotenv").config();
 
 const app = express();
+const googleAuthClient = new OAuth2Client();
 const PORT = process.env.PORT || 3000;
 
 app.set("trust proxy", 1);
