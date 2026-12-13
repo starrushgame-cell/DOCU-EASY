@@ -2,7 +2,8 @@ const express = require("express");
 const path = require("path");
 const crypto = require("crypto");
 const bcrypt = require("bcryptjs");
-const { MongoClient } = require("mongodb");
+const { MongoClient, ObjectId } = require("mongodb");
+const nodemailer = require("nodemailer");
 const { rateLimit } = require("express-rate-limit");
 
 require("dotenv").config();
@@ -43,7 +44,7 @@ let db;
 let users;
 let securityLogs;
 let captchaTickets;
-
+let profileOtps;
 let deleteDb = null;
 let deletedUsers = null;
 
@@ -62,6 +63,247 @@ const CAPTCHA_TICKET_LIFETIME = 3 * 60 * 1000;
 
 const RECAPTCHA_HOSTNAME =
     process.env.RECAPTCHA_HOSTNAME || "docu-easy.onrender.com";
+const PROFILE_TOKEN_LIFETIME = 30 * 24 * 60 * 60 * 1000;
+const PROFILE_OTP_LIFETIME = 5 * 60 * 1000;
+const PROFILE_OTP_MAX_ATTEMPTS = 5;
+
+const PROFILE_TOKEN_SECRET = process.env.PROFILE_TOKEN_SECRET;
+
+const PROFILE_OTP_RESEND_WAIT = 60 * 1000;
+
+const profileOtpLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    limit: 10,
+    standardHeaders: "draft-8",
+    legacyHeaders: false,
+    message: {
+        success: false,
+        message: "Too many OTP requests. Please try again later."
+    }
+});
+
+function createProfileToken(user) {
+    const payload = {
+        sub: String(user._id),
+        exp: Date.now() + PROFILE_TOKEN_LIFETIME,
+        ver: Number(user.tokenVersion || 0)
+    };
+
+    const encoded = Buffer
+        .from(JSON.stringify(payload))
+        .toString("base64url");
+
+    const signature = crypto
+        .createHmac("sha256", PROFILE_TOKEN_SECRET)
+        .update(encoded)
+        .digest("base64url");
+
+    return `${encoded}.${signature}`;
+}
+
+function verifyProfileToken(token) {
+    try {
+        if (!PROFILE_TOKEN_SECRET || typeof token !== "string") {
+            return null;
+        }
+
+        const parts = token.split(".");
+        if (parts.length !== 2) return null;
+
+        const [encoded, suppliedSignature] = parts;
+
+        const expectedSignature = crypto
+            .createHmac("sha256", PROFILE_TOKEN_SECRET)
+            .update(encoded)
+            .digest();
+
+        const actualSignature = Buffer.from(
+            suppliedSignature,
+            "base64url"
+        );
+
+        if (
+            actualSignature.length !== expectedSignature.length ||
+            !crypto.timingSafeEqual(actualSignature, expectedSignature)
+        ) {
+            return null;
+        }
+
+        const payload = JSON.parse(
+            Buffer.from(encoded, "base64url").toString("utf8")
+        );
+
+        if (
+            !payload.sub ||
+            !ObjectId.isValid(payload.sub) ||
+            !Number.isFinite(payload.exp) ||
+            payload.exp <= Date.now()
+        ) {
+            return null;
+        }
+
+        return payload;
+    } catch (_) {
+        return null;
+    }
+}
+
+async function requireAppUser(req, res, next) {
+    try {
+        const header = String(req.get("authorization") || "");
+        const match = header.match(/^Bearer\s+(.+)$/i);
+
+        if (!match) {
+            return res.status(401).json({
+                success: false,
+                message: "Login session expired. Please login again."
+            });
+        }
+
+        const payload = verifyProfileToken(match[1]);
+
+        if (!payload) {
+            return res.status(401).json({
+                success: false,
+                message: "Invalid or expired login session."
+            });
+        }
+
+        const user = await users.findOne({
+            _id: new ObjectId(payload.sub)
+        });
+
+        if (
+            !user ||
+            !isAccountActive(user) ||
+            Number(user.tokenVersion || 0) !== Number(payload.ver || 0)
+        ) {
+            return res.status(401).json({
+                success: false,
+                message: "Your session is no longer valid. Please login again."
+            });
+        }
+
+        req.appUser = user;
+        next();
+
+    } catch (error) {
+        console.error("Profile authentication error:", error.message);
+
+        return res.status(500).json({
+            success: false,
+            message: "Authentication error."
+        });
+    }
+}
+
+function getMailer() {
+    if (
+        !process.env.SMTP_HOST ||
+        !process.env.SMTP_USER ||
+        !process.env.SMTP_PASS
+    ) {
+        throw new Error("SMTP configuration is incomplete.");
+    }
+
+    return nodemailer.createTransport({
+        host: process.env.SMTP_HOST,
+        port: Number(process.env.SMTP_PORT || 465),
+        secure: Number(process.env.SMTP_PORT || 465) === 465,
+        auth: {
+            user: process.env.SMTP_USER,
+            pass: process.env.SMTP_PASS
+        }
+    });
+}
+
+function hashProfileOtp(code) {
+    return crypto
+        .createHmac("sha256", PROFILE_TOKEN_SECRET)
+        .update(String(code))
+        .digest("hex");
+}
+
+async function sendProfileOtp(email, code, purpose) {
+    const subject = purpose === "GMAIL_CHANGE"
+        ? "DOCU EASY - Verify your new Gmail"
+        : "DOCU EASY - Password change verification";
+
+    const message = purpose === "GMAIL_CHANGE"
+        ? `Your DOCU EASY Gmail change verification code is: ${code}\n\nThis code expires in 5 minutes. Do not share it with anyone.`
+        : `Your DOCU EASY password change verification code is: ${code}\n\nThis code expires in 5 minutes. Do not share it with anyone.`;
+
+    await getMailer().sendMail({
+        from: `"DOCU EASY Security" <${process.env.SMTP_USER}>`,
+        to: email,
+        subject,
+        text: message
+    });
+}
+
+async function getApproximateLocation(ip) {
+    try {
+        const cleanIp = String(ip || "").replace(/^::ffff:/, "");
+
+        if (
+            !cleanIp ||
+            cleanIp === "::1" ||
+            cleanIp === "127.0.0.1" ||
+            cleanIp.startsWith("10.") ||
+            cleanIp.startsWith("192.168.") ||
+            cleanIp.startsWith("172.16.")
+        ) {
+            return "Unavailable";
+        }
+
+        const response = await fetch(
+            `https://ipwho.is/${encodeURIComponent(cleanIp)}`,
+            { signal: AbortSignal.timeout(4000) }
+        );
+
+        if (!response.ok) return "Unavailable";
+
+        const data = await response.json();
+
+        if (!data.success) return "Unavailable";
+
+        return [
+            data.city,
+            data.region,
+            data.country
+        ].filter(Boolean).join(", ") || "Unavailable";
+
+    } catch (_) {
+        return "Unavailable";
+    }
+}
+
+async function sendProfileSecurityAlert(email, title, req, changedDetail) {
+    try {
+        const ip = String(req.ip || "");
+        const device = String(req.get("user-agent") || "Unknown device");
+        const location = await getApproximateLocation(ip);
+
+        await getMailer().sendMail({
+            from: `"DOCU EASY Security" <${process.env.SMTP_USER}>`,
+            to: email,
+            subject: `DOCU EASY Security Alert: ${title}`,
+            text:
+                `A security-related change was made to your DOCU EASY account.\n\n` +
+                `Change: ${title}\n` +
+                `${changedDetail}\n` +
+                `Date: ${new Date().toISOString()}\n` +
+                `Device: ${device}\n` +
+                `Approximate location: ${location}\n` +
+                `IP address: ${ip || "Unavailable"}\n\n` +
+                `If you did not make this change, contact DOCU EASY support immediately.\n\n` +
+                `Your password and verification code are never included in this alert.`
+        });
+
+    } catch (error) {
+        console.error("Security alert email error:", error.message);
+    }
+}
 
 // ==========================================
 // RATE LIMIT
@@ -198,6 +440,128 @@ function getTimedAccountInfo(user) {
     };
 }
 
+async function createProfileOtp(user, purpose, targetEmail, extra = {}) {
+    if (!profileOtps) {
+        throw new Error("Profile OTP collection is not ready.");
+    }
+
+    const now = new Date();
+
+    const previous = await profileOtps.findOne({
+        userId: user._id,
+        purpose,
+        createdAt: {
+            $gt: new Date(now.getTime() - PROFILE_OTP_RESEND_WAIT)
+        }
+    });
+
+    if (previous) {
+        return {
+            success: false,
+            message: "Please wait 60 seconds before requesting another OTP."
+        };
+    }
+
+    const code = String(crypto.randomInt(100000, 1000000));
+
+    const record = {
+        userId: user._id,
+        purpose,
+        targetEmail,
+        otpHash: hashProfileOtp(code),
+        attempts: 0,
+        createdAt: now,
+        expiresAt: new Date(now.getTime() + PROFILE_OTP_LIFETIME),
+        consumedAt: null,
+        ...extra
+    };
+
+    await profileOtps.deleteMany({
+        userId: user._id,
+        purpose
+    });
+
+    await profileOtps.insertOne(record);
+
+    try {
+        await sendProfileOtp(targetEmail, code, purpose);
+    } catch (error) {
+        await profileOtps.deleteOne({
+            userId: user._id,
+            purpose,
+            otpHash: record.otpHash
+        });
+
+        throw error;
+    }
+
+    return {
+        success: true,
+        message: `Verification OTP sent to ${targetEmail}.`
+    };
+}
+
+async function verifyProfileOtp(user, purpose, code) {
+    const cleanCode = String(code || "").trim();
+
+    if (!/^\d{6}$/.test(cleanCode)) {
+        return {
+            success: false,
+            message: "Enter the valid 6-digit OTP."
+        };
+    }
+
+    const record = await profileOtps.findOne({
+        userId: user._id,
+        purpose,
+        consumedAt: null,
+        expiresAt: { $gt: new Date() }
+    });
+
+    if (!record) {
+        return {
+            success: false,
+            message: "OTP expired or not found. Request a new OTP."
+        };
+    }
+
+    if (record.attempts >= PROFILE_OTP_MAX_ATTEMPTS) {
+        await profileOtps.deleteOne({ _id: record._id });
+
+        return {
+            success: false,
+            message: "Maximum OTP attempts exceeded. Request a new OTP."
+        };
+    }
+
+    const expected = Buffer.from(record.otpHash, "hex");
+    const supplied = Buffer.from(hashProfileOtp(cleanCode), "hex");
+
+    const matches =
+        expected.length === supplied.length &&
+        crypto.timingSafeEqual(expected, supplied);
+
+    if (!matches) {
+        const attempts = record.attempts + 1;
+
+        await profileOtps.updateOne(
+            { _id: record._id },
+            { $set: { attempts } }
+        );
+
+        return {
+            success: false,
+            message: attempts >= PROFILE_OTP_MAX_ATTEMPTS
+                ? "Maximum OTP attempts exceeded. Request a new OTP."
+                : `Incorrect OTP. ${PROFILE_OTP_MAX_ATTEMPTS - attempts} attempt(s) remaining.`
+        };
+    }
+
+    return {
+        success: true,
+        record
+    };
+}
 // ==========================================
 // SECURITY LOG
 // ==========================================
@@ -678,12 +1042,6 @@ async function findDeletedAccount(number, gmail) {
 
     return uniqueMatches;
 }
-
-// ==========================================
-// SHARED REGISTER LOGIC
-// ==========================================
-
-
 async function handleRegister(req, res, options = {}) {
     try {
         const {
@@ -1011,12 +1369,8 @@ app.post(
         }
     }
 );
-
-// ==========================================
 // SHARED LOGIN LOGIC
-// ==========================================
-
-async function handleLogin(req, res) {
+async function handleLogin(req, res, options = {}) {
     try {
         const identifier = String(
             req.body.identifier ||
@@ -1110,7 +1464,6 @@ async function handleLogin(req, res) {
 
         // ======================================
         // ACCOUNT HOLD CHECK
-        // ADMIN CONTROLLED - NO AUTO ACTIVATION
         // ======================================
 
         if (currentStatus === "ACCOUNT_HOLD") {
@@ -1324,7 +1677,7 @@ async function handleLogin(req, res) {
                 _id: user._id
             });
 
-            if (!isAccountActive(refreshedUser)) {
+            if (!refreshedUser || !isAccountActive(refreshedUser)) {
                 return res.status(403).json({
                     success: false,
                     status: refreshedUser?.status || currentStatus,
@@ -1335,9 +1688,9 @@ async function handleLogin(req, res) {
             await logSecurity({
                 event: "LOGIN_SUCCESS",
                 identifier: userIdentifier,
-                gmail: user.gmail,
-                number: user.number,
-                name: user.name,
+                gmail: refreshedUser.gmail,
+                number: refreshedUser.number,
+                name: refreshedUser.name,
                 userId: user._id,
                 ip: req.ip,
                 userAgent: req.get("user-agent") || "",
@@ -1347,7 +1700,10 @@ async function handleLogin(req, res) {
             return res.json({
                 success: true,
                 message: "Login successful.",
-                user: safeUser(refreshedUser)
+                user: safeUser(refreshedUser),
+                ...(options.issueAppToken
+                    ? { accessToken: createProfileToken(refreshedUser) }
+                    : {})
             });
         }
 
@@ -1383,7 +1739,7 @@ async function handleLogin(req, res) {
             _id: user._id
         });
 
-        if (!isAccountActive(activeUser)) {
+        if (!activeUser || !isAccountActive(activeUser)) {
             return res.status(403).json({
                 success: false,
                 status: activeUser?.status || "INACTIVE",
@@ -1394,9 +1750,9 @@ async function handleLogin(req, res) {
         await logSecurity({
             event: "LOGIN_SUCCESS",
             identifier: userIdentifier,
-            gmail: user.gmail,
-            number: user.number,
-            name: user.name,
+            gmail: activeUser.gmail,
+            number: activeUser.number,
+            name: activeUser.name,
             userId: user._id,
             ip: req.ip,
             userAgent: req.get("user-agent") || "",
@@ -1406,7 +1762,10 @@ async function handleLogin(req, res) {
         return res.json({
             success: true,
             message: "Login successful.",
-            user: safeUser(activeUser)
+            user: safeUser(activeUser),
+            ...(options.issueAppToken
+                ? { accessToken: createProfileToken(activeUser) }
+                : {})
         });
 
     } catch (error) {
@@ -1452,54 +1811,486 @@ app.post("/api/login", loginLimiter, async (req, res) => {
 // ==========================================
 // ANDROID LOGIN
 // ==========================================
+app.post("/api/app/login", loginLimiter, async (req, res) => {
+    try {
+        const valid = await consumeCaptchaTicket(
+            req,
+            res,
+            "login"
+        );
 
-app.post(
-    "/api/app/login",
-    loginLimiter,
-    async (req, res) => {
-        try {
-            const valid = await consumeCaptchaTicket(
-                req,
-                res,
-                "login"
-            );
+        if (!valid) return;
 
-            if (!valid) return;
+        return await handleLogin(req, res, {
+            issueAppToken: true
+        });
 
-            return await handleLogin(req, res);
+    } catch (error) {
+        console.error("Android login route error:", error);
 
-        } catch (error) {
-            console.error("Android login route error:", error);
+        return res.status(500).json({
+            success: false,
+            message: "Login failed."
+        });
+    }
+});
+// GET LATEST PROFILE FROM MONGODB
+app.get("/api/app/profile", requireAppUser, async (req, res) => {
+    try {
+        const latestUser = await users.findOne({
+            _id: req.appUser._id
+        });
 
-            return res.status(500).json({
+        if (!latestUser || !isAccountActive(latestUser)) {
+            return res.status(403).json({
                 success: false,
-                message: "Login failed."
+                message: "Account is not active."
             });
         }
-    }
-);
 
+        return res.json({
+            success: true,
+            user: safeUser(latestUser)
+        });
+
+    } catch (error) {
+        console.error("Get profile error:", error);
+
+        return res.status(500).json({
+            success: false,
+            message: "Unable to load profile."
+        });
+    }
+});
+// UPDATE PROFILE PHOTO
+app.post("/api/app/profile/photo", requireAppUser, async (req, res) => {
+    try {
+        const photo = req.body.photo;
+
+        if (!isValidAndroidPhoto(photo)) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid photo. Please select a valid JPG, PNG or WEBP image."
+            });
+        }
+
+        const result = await users.updateOne(
+            { _id: req.appUser._id },
+            {
+                $set: {
+                    photo,
+                    photoUpdatedAt: new Date()
+                }
+            }
+        );
+
+        if (result.matchedCount !== 1) {
+            return res.status(404).json({
+                success: false,
+                message: "Account not found."
+            });
+        }
+
+        await logSecurity({
+            event: "PROFILE_PHOTO_UPDATED",
+            identifier: getIdentifier(req.appUser),
+            gmail: req.appUser.gmail,
+            number: req.appUser.number,
+            name: req.appUser.name,
+            userId: req.appUser._id,
+            ip: req.ip,
+            userAgent: req.get("user-agent") || "",
+            message: "Profile photo updated successfully."
+        });
+
+        return res.json({
+            success: true,
+            message: "Profile photo updated successfully."
+        });
+
+    } catch (error) {
+        console.error("Photo update error:", error);
+
+        return res.status(500).json({
+            success: false,
+            message: "Photo update failed."
+        });
+    }
+});
+// REQUEST GMAIL CHANGE OTP
+app.post("/api/app/profile/gmail/request-otp", profileOtpLimiter, requireAppUser, async (req, res) => {
+    try {
+        const currentGmail = String(
+            req.body.currentGmail || ""
+        ).trim().toLowerCase();
+
+        const password = String(req.body.password || "");
+
+        const newGmail = String(
+            req.body.newGmail || ""
+        ).trim().toLowerCase();
+
+        if (
+            !currentGmail ||
+            !password ||
+            !newGmail ||
+            !/^\S+@\S+\.\S+$/.test(newGmail)
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "Enter valid current Gmail, password and new Gmail."
+            });
+        }
+
+        if (
+            currentGmail !==
+            String(req.appUser.gmail || "").toLowerCase()
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "Current Gmail does not match your account."
+            });
+        }
+
+        const passwordMatches = await bcrypt.compare(
+            password,
+            String(req.appUser.password || "")
+        );
+
+        if (!passwordMatches) {
+            return res.status(401).json({
+                success: false,
+                message: "Current password is incorrect."
+            });
+        }
+
+        if (newGmail === currentGmail) {
+            return res.status(400).json({
+                success: false,
+                message: "New Gmail must be different."
+            });
+        }
+
+        const duplicate = await users.findOne({
+            gmail: {
+                $regex: "^" + escapeRegex(newGmail) + "$",
+                $options: "i"
+            },
+            _id: { $ne: req.appUser._id }
+        });
+
+        if (duplicate) {
+            return res.status(409).json({
+                success: false,
+                message: "This Gmail is already used by another account."
+            });
+        }
+
+        const result = await createProfileOtp(
+            req.appUser,
+            "GMAIL_CHANGE",
+            newGmail,
+            { pendingGmail: newGmail }
+        );
+
+        if (!result.success) {
+            return res.status(429).json(result);
+        }
+
+        return res.json(result);
+
+    } catch (error) {
+        console.error("Gmail OTP request error:", error.message);
+
+        return res.status(503).json({
+            success: false,
+            message: "Unable to send OTP. Check email service configuration."
+        });
+    }
+});
+// VERIFY GMAIL OTP AND UPDATE GMAIL
+app.post("/api/app/profile/gmail/verify-otp", requireAppUser, async (req, res) => {
+    try {
+        const result = await verifyProfileOtp(
+            req.appUser,
+            "GMAIL_CHANGE",
+            req.body.otp
+        );
+
+        if (!result.success) {
+            return res.status(400).json(result);
+        }
+
+        const record = result.record;
+        const newGmail = String(record.pendingGmail || "")
+            .trim()
+            .toLowerCase();
+
+        if (!/^\S+@\S+\.\S+$/.test(newGmail)) {
+            return res.status(400).json({
+                success: false,
+                message: "Pending Gmail is invalid. Request a new OTP."
+            });
+        }
+
+        const oldGmail = String(req.appUser.gmail || "");
+
+        try {
+            const update = await users.updateOne(
+                { _id: req.appUser._id },
+                {
+                    $set: {
+                        gmail: newGmail,
+                        gmailUpdatedAt: new Date()
+                    }
+                }
+            );
+
+            if (update.matchedCount !== 1) {
+                return res.status(404).json({
+                    success: false,
+                    message: "Account not found."
+                });
+            }
+
+        } catch (error) {
+            if (error.code === 11000) {
+                return res.status(409).json({
+                    success: false,
+                    message: "This Gmail is already registered."
+                });
+            }
+
+            throw error;
+        }
+
+        await profileOtps.updateOne(
+            { _id: record._id },
+            { $set: { consumedAt: new Date() } }
+        );
+
+        await logSecurity({
+            event: "PROFILE_GMAIL_UPDATED",
+            identifier: newGmail,
+            gmail: newGmail,
+            number: req.appUser.number,
+            name: req.appUser.name,
+            userId: req.appUser._id,
+            ip: req.ip,
+            userAgent: req.get("user-agent") || "",
+            message: "Account Gmail changed successfully."
+        });
+
+        await sendProfileSecurityAlert(
+            oldGmail,
+            "Gmail address changed",
+            req,
+            `New Gmail address: ${newGmail}`
+        );
+
+        return res.json({
+            success: true,
+            message: "Gmail updated successfully.",
+            gmail: newGmail
+        });
+
+    } catch (error) {
+        console.error("Gmail verification error:", error);
+
+        return res.status(500).json({
+            success: false,
+            message: "Gmail update failed."
+        });
+    }
+});
+// REQUEST PASSWORD CHANGE OTP
+app.post("/api/app/profile/password/request-otp", profileOtpLimiter, requireAppUser, async (req, res) => {
+    try {
+        const currentPassword = String(
+            req.body.currentPassword || ""
+        );
+
+        const newPassword = String(
+            req.body.newPassword || ""
+        );
+
+        const confirmPassword = String(
+            req.body.confirmPassword || ""
+        );
+
+        if (
+            !currentPassword ||
+            !newPassword ||
+            !confirmPassword
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "Fill all password fields."
+            });
+        }
+
+        const currentMatches = await bcrypt.compare(
+            currentPassword,
+            String(req.appUser.password || "")
+        );
+
+        if (!currentMatches) {
+            return res.status(401).json({
+                success: false,
+                message: "Current password is incorrect."
+            });
+        }
+
+        if (newPassword.length < 6) {
+            return res.status(400).json({
+                success: false,
+                message: "New password must be at least 6 characters."
+            });
+        }
+
+        if (newPassword !== confirmPassword) {
+            return res.status(400).json({
+                success: false,
+                message: "New password and confirm password do not match."
+            });
+        }
+
+        if (newPassword === currentPassword) {
+            return res.status(400).json({
+                success: false,
+                message: "New password must be different from current password."
+            });
+        }
+
+        const pendingPasswordHash = await bcrypt.hash(
+            newPassword,
+            12
+        );
+
+        const result = await createProfileOtp(
+            req.appUser,
+            "PASSWORD_CHANGE",
+            req.appUser.gmail,
+            { pendingPasswordHash }
+        );
+
+        if (!result.success) {
+            return res.status(429).json(result);
+        }
+
+        return res.json(result);
+
+    } catch (error) {
+        console.error("Password OTP request error:", error.message);
+
+        return res.status(503).json({
+            success: false,
+            message: "Unable to send OTP. Check email service configuration."
+        });
+    }
+});
+// VERIFY PASSWORD OTP AND UPDATE PASSWORD
+app.post("/api/app/profile/password/verify-otp", requireAppUser, async (req, res) => {
+    try {
+        const result = await verifyProfileOtp(
+            req.appUser,
+            "PASSWORD_CHANGE",
+            req.body.otp
+        );
+
+        if (!result.success) {
+            return res.status(400).json(result);
+        }
+
+        const record = result.record;
+
+        if (
+            typeof record.pendingPasswordHash !== "string" ||
+            !record.pendingPasswordHash.startsWith("$2")
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "Password change request is invalid. Request a new OTP."
+            });
+        }
+
+        const update = await users.updateOne(
+            { _id: req.appUser._id },
+            {
+                $set: {
+                    password: record.pendingPasswordHash,
+                    passwordUpdatedAt: new Date()
+                }
+            }
+        );
+
+        if (update.matchedCount !== 1) {
+            return res.status(404).json({
+                success: false,
+                message: "Account not found."
+            });
+        }
+
+        await profileOtps.updateOne(
+            { _id: record._id },
+            { $set: { consumedAt: new Date() } }
+        );
+
+        await logSecurity({
+            event: "PROFILE_PASSWORD_UPDATED",
+            identifier: getIdentifier(req.appUser),
+            gmail: req.appUser.gmail,
+            number: req.appUser.number,
+            name: req.appUser.name,
+            userId: req.appUser._id,
+            ip: req.ip,
+            userAgent: req.get("user-agent") || "",
+            message: "Account password changed successfully."
+        });
+
+        await sendProfileSecurityAlert(
+            req.appUser.gmail,
+            "Password changed",
+            req,
+            "Your DOCU EASY account password was changed successfully."
+        );
+
+        return res.json({
+            success: true,
+            message: "Password updated successfully."
+        });
+
+    } catch (error) {
+        console.error("Password verification error:", error);
+
+        return res.status(500).json({
+            success: false,
+            message: "Password update failed."
+        });
+    }
+});
 // ==========================================
 // UNKNOWN ROUTES
 // ==========================================
-
 app.use((req, res) => {
     res.status(404).json({
         success: false,
         message: "Route not found."
     });
 });
-
 // ==========================================
 // START SERVER
 // ==========================================
-
 async function startServer() {
     try {
         if (!process.env.RECAPTCHA_SECRET_KEY) {
             throw new Error("RECAPTCHA_SECRET_KEY is missing.");
         }
-
+        if (!PROFILE_TOKEN_SECRET || PROFILE_TOKEN_SECRET.length < 32) {
+            throw new Error(
+                "PROFILE_TOKEN_SECRET is missing or too short. Use at least 32 characters."
+            );
+        }
         const dbName = process.env.DB_NAME || "docu_easy";
 
         // MAIN DATABASE
@@ -1566,6 +2357,31 @@ async function startServer() {
 
         captchaTickets = db.collection("captcha_tickets");
 
+        // PROFILE OTP COLLECTION
+
+        const profileOtpCollections = await db.listCollections(
+            { name: "profile_otps" },
+            { nameOnly: true }
+        ).toArray();
+
+        if (profileOtpCollections.length === 0) {
+            await db.createCollection("profile_otps");
+        }
+
+        profileOtps = db.collection("profile_otps");
+
+        await profileOtps.createIndex(
+            { userId: 1, purpose: 1 },
+            { name: "profile_otp_user_purpose" }
+        );
+
+        await profileOtps.createIndex(
+            { expiresAt: 1 },
+            {
+                expireAfterSeconds: 0,
+                name: "profile_otp_expiry"
+            }
+        );
         // USER INDEXES
 
         await ensureIndex(
@@ -1650,5 +2466,4 @@ async function startServer() {
         process.exit(1);
     }
 }
-
 startServer();
