@@ -232,6 +232,12 @@ async function sendBrevoEmail(email, subject, message) {
     return true;
 }
 
+function hashProfileOtp(code) {
+    return crypto
+        .createHmac("sha256", PROFILE_TOKEN_SECRET)
+        .update(String(code))
+        .digest("hex");
+}
 async function sendProfileOtp(email, code, purpose) {
     const subject = purpose === "GMAIL_CHANGE"
         ? "DOCU EASY - Verify your new Gmail"
