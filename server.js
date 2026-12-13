@@ -1,11 +1,12 @@
 const express = require("express");
+const googleAuthClient = new OAuth2Client();
 const path = require("path");
 const crypto = require("crypto");
 const bcrypt = require("bcryptjs");
 const { MongoClient, ObjectId } = require("mongodb");
 const nodemailer = require("nodemailer");
 const { rateLimit } = require("express-rate-limit");
-
+const { OAuth2Client } = require("google-auth-library");
 require("dotenv").config();
 
 const app = express();
@@ -47,30 +48,30 @@ let captchaTickets;
 let profileOtps;
 let deleteDb = null;
 let deletedUsers = null;
-
+let gmailChangeGrants;
 // ==========================================
 // SECURITY AND TIMING CONSTANTS
 // ==========================================
-
 const LOCK_LIMIT = 3;
 const LOCK_TIME = 3 * 60 * 1000;
-
 const ADMIN_REGISTRATION_WAIT = 24 * 60 * 60 * 1000;
 const HOLD_ACCOUNT_TIME = 12 * 60 * 60 * 1000;
-
 const MAX_ANDROID_PHOTO_LENGTH = 7 * 1024 * 1024;
 const CAPTCHA_TICKET_LIFETIME = 3 * 60 * 1000;
-
 const RECAPTCHA_HOSTNAME =
     process.env.RECAPTCHA_HOSTNAME || "docu-easy.onrender.com";
 const PROFILE_TOKEN_LIFETIME = 30 * 24 * 60 * 60 * 1000;
 const PROFILE_OTP_LIFETIME = 5 * 60 * 1000;
 const PROFILE_OTP_MAX_ATTEMPTS = 5;
-
 const PROFILE_TOKEN_SECRET = process.env.PROFILE_TOKEN_SECRET;
-
 const PROFILE_OTP_RESEND_WAIT = 60 * 1000;
-
+const GMAIL_CHANGE_GRANT_LIFETIME = 5 * 60 * 1000;
+function hashGmailGrant(token) {
+    return crypto
+        .createHash("sha256")
+        .update(String(token))
+        .digest("hex");
+}
 const profileOtpLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
     limit: 10,
@@ -2103,6 +2104,420 @@ app.post("/api/app/profile/gmail/verify-otp", requireAppUser, async (req, res) =
         });
     }
 });
+// ==========================================
+// STEP 1: VERIFY GOOGLE ID TOKEN
+// ==========================================
+app.post("/api/app/profile/gmail/google-verify", profileOtpLimiter, requireAppUser, async (req, res) => {
+    try {
+        const webClientId = process.env.GOOGLE_WEB_CLIENT_ID;
+        const idToken = String(req.body.idToken || "");
+
+        if (!webClientId) {
+            return res.status(503).json({
+                success: false,
+                message: "Google verification is not configured."
+            });
+        }
+
+        if (!idToken || idToken.length > 10000) {
+            return res.status(400).json({
+                success: false,
+                message: "Google ID Token is required."
+            });
+        }
+
+        const ticket = await googleAuthClient.verifyIdToken({
+            idToken,
+            audience: webClientId
+        });
+
+        const payload = ticket.getPayload();
+
+        if (
+            !payload ||
+            payload.email_verified !== true ||
+            !payload.email ||
+            !payload.sub
+        ) {
+            return res.status(401).json({
+                success: false,
+                message: "Google account verification failed."
+            });
+        }
+
+        const googleEmail = String(payload.email)
+            .trim()
+            .toLowerCase();
+
+        const currentEmail = String(req.appUser.gmail || "")
+            .trim()
+            .toLowerCase();
+
+        if (googleEmail !== currentEmail) {
+            return res.status(403).json({
+                success: false,
+                message: "Selected Google account does not match your current DOCU EASY Gmail."
+            });
+        }
+
+        const grantToken = crypto.randomBytes(32).toString("hex");
+        const now = new Date();
+
+        await gmailChangeGrants.insertOne({
+            tokenHash: hashGmailGrant(grantToken),
+            userId: req.appUser._id,
+            googleSub: payload.sub,
+            googleEmail,
+            createdAt: now,
+            expiresAt: new Date(
+                now.getTime() + GMAIL_CHANGE_GRANT_LIFETIME
+            ),
+            consumedAt: null
+        });
+
+        await logSecurity({
+            event: "PROFILE_GMAIL_GOOGLE_VERIFIED",
+            identifier: googleEmail,
+            gmail: googleEmail,
+            number: req.appUser.number,
+            name: req.appUser.name,
+            userId: req.appUser._id,
+            ip: req.ip,
+            userAgent: req.get("user-agent") || "",
+            message: "Current Gmail verified through Google ID Token."
+        });
+
+        return res.json({
+            success: true,
+            message: "Current Gmail verified successfully.",
+            gmailGrant: grantToken,
+            gmail: googleEmail
+        });
+
+    } catch (error) {
+        console.error("Google Gmail verification error:", error.message);
+
+        return res.status(401).json({
+            success: false,
+            message: "Google account verification failed. Please try again."
+        });
+    }
+});
+// ==========================================
+// STEP 2: SEND OTP TO NEW GMAIL
+// ==========================================
+app.post("/api/app/profile/gmail/request-otp", profileOtpLimiter, requireAppUser, async (req, res) => {
+    try {
+        const grantToken = String(req.body.gmailGrant || "");
+        const newGmail = String(req.body.newGmail || "")
+            .trim()
+            .toLowerCase();
+
+        if (
+            !/^[a-f0-9]{64}$/.test(grantToken) ||
+            !/^[a-z0-9._%+-]+@gmail\.com$/i.test(newGmail)
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "Enter a valid new Gmail address."
+            });
+        }
+
+        const tokenHash = hashGmailGrant(grantToken);
+
+        const grant = await gmailChangeGrants.findOne({
+            tokenHash,
+            userId: req.appUser._id,
+            consumedAt: null,
+            expiresAt: { $gt: new Date() }
+        });
+
+        if (!grant) {
+            return res.status(401).json({
+                success: false,
+                message: "Google verification expired. Verify your current Gmail again."
+            });
+        }
+
+        const currentGmail = String(req.appUser.gmail || "")
+            .trim()
+            .toLowerCase();
+
+        if (grant.googleEmail !== currentGmail) {
+            return res.status(403).json({
+                success: false,
+                message: "Current Gmail verification is no longer valid."
+            });
+        }
+
+        if (newGmail === currentGmail) {
+            return res.status(400).json({
+                success: false,
+                message: "New Gmail must be different."
+            });
+        }
+
+        const duplicate = await users.findOne({
+            gmail: {
+                $regex: "^" + escapeRegex(newGmail) + "$",
+                $options: "i"
+            },
+            _id: { $ne: req.appUser._id }
+        });
+
+        if (duplicate) {
+            return res.status(409).json({
+                success: false,
+                message: "This Gmail is already used by another account."
+            });
+        }
+
+        const result = await createProfileOtp(
+            req.appUser,
+            "GMAIL_CHANGE",
+            newGmail,
+            {
+                pendingGmail: newGmail,
+                oldGmail: currentGmail,
+                gmailGrantHash: tokenHash
+            }
+        );
+
+        if (!result.success) {
+            return res.status(429).json(result);
+        }
+
+        return res.json(result);
+
+    } catch (error) {
+        console.error("New Gmail OTP request error:", error);
+
+        return res.status(503).json({
+            success: false,
+            message: "Unable to send OTP. Check email service configuration."
+        });
+    }
+});
+// ==========================================
+// STEP 3: VERIFY OTP ONLY
+// DOES NOT UPDATE GMAIL
+// ==========================================
+app.post("/api/app/profile/gmail/verify-otp", requireAppUser, async (req, res) => {
+    try {
+        const result = await verifyProfileOtp(
+            req.appUser,
+            "GMAIL_CHANGE",
+            req.body.otp
+        );
+
+        if (!result.success) {
+            return res.status(400).json(result);
+        }
+
+        const record = result.record;
+
+        if (
+            !record.pendingGmail ||
+            !record.oldGmail ||
+            !record.gmailGrantHash
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "Gmail change request is invalid."
+            });
+        }
+
+        const grant = await gmailChangeGrants.findOne({
+            tokenHash: record.gmailGrantHash,
+            userId: req.appUser._id,
+            consumedAt: null,
+            expiresAt: { $gt: new Date() }
+        });
+
+        if (!grant) {
+            return res.status(401).json({
+                success: false,
+                message: "Google verification expired. Start again."
+            });
+        }
+
+        const updated = await profileOtps.updateOne(
+            {
+                _id: record._id,
+                consumedAt: null,
+                expiresAt: { $gt: new Date() }
+            },
+            {
+                $set: {
+                    verifiedAt: new Date()
+                }
+            }
+        );
+
+        if (updated.modifiedCount !== 1) {
+            return res.status(400).json({
+                success: false,
+                message: "OTP verification could not be completed."
+            });
+        }
+
+        return res.json({
+            success: true,
+            verified: true,
+            confirmRequired: true,
+            message: "OTP verified. Confirm to change your Gmail."
+        });
+
+    } catch (error) {
+        console.error("Gmail OTP verification error:", error);
+
+        return res.status(500).json({
+            success: false,
+            message: "Gmail OTP verification failed."
+        });
+    }
+});
+// ==========================================
+// STEP 4: FINAL CONFIRM AND UPDATE GMAIL
+// ==========================================
+app.post("/api/app/profile/gmail/confirm", requireAppUser, async (req, res) => {
+    try {
+        const record = await profileOtps.findOne({
+            userId: req.appUser._id,
+            purpose: "GMAIL_CHANGE",
+            consumedAt: null,
+            verifiedAt: { $exists: true },
+            expiresAt: { $gt: new Date() }
+        });
+
+        if (!record) {
+            return res.status(400).json({
+                success: false,
+                message: "Verified Gmail request not found. Verify OTP again."
+            });
+        }
+
+        const oldGmail = String(record.oldGmail || "")
+            .trim()
+            .toLowerCase();
+
+        const newGmail = String(record.pendingGmail || "")
+            .trim()
+            .toLowerCase();
+
+        if (
+            !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(oldGmail) ||
+            !/^[a-z0-9._%+-]+@gmail\.com$/i.test(newGmail)
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "Gmail change request is invalid."
+            });
+        }
+
+        const grant = await gmailChangeGrants.findOne({
+            tokenHash: record.gmailGrantHash,
+            userId: req.appUser._id,
+            consumedAt: null,
+            expiresAt: { $gt: new Date() }
+        });
+
+        if (!grant || grant.googleEmail !== oldGmail) {
+            return res.status(401).json({
+                success: false,
+                message: "Google verification expired. Start again."
+            });
+        }
+
+        if (
+            String(req.appUser.gmail || "").toLowerCase() !== oldGmail
+        ) {
+            return res.status(409).json({
+                success: false,
+                message: "Your current Gmail has changed. Start again."
+            });
+        }
+
+        // Atomic condition prevents changing an account
+        // whose Gmail has already changed.
+        const update = await users.updateOne(
+            {
+                _id: req.appUser._id,
+                gmail: req.appUser.gmail,
+                status: "ACTIVE",
+                blocked: { $nin: [true, "true"] }
+            },
+            {
+                $set: {
+                    gmail: newGmail,
+                    gmailUpdatedAt: new Date()
+                }
+            }
+        );
+
+        if (update.matchedCount !== 1) {
+            return res.status(409).json({
+                success: false,
+                message: "Account changed or is no longer active. Please reload your profile."
+            });
+        }
+
+        const now = new Date();
+
+        await profileOtps.updateOne(
+            { _id: record._id, consumedAt: null },
+            { $set: { consumedAt: now } }
+        );
+
+        await gmailChangeGrants.updateOne(
+            {
+                tokenHash: record.gmailGrantHash,
+                consumedAt: null
+            },
+            { $set: { consumedAt: now } }
+        );
+
+        await logSecurity({
+            event: "PROFILE_GMAIL_UPDATED",
+            identifier: newGmail,
+            gmail: newGmail,
+            number: req.appUser.number,
+            name: req.appUser.name,
+            userId: req.appUser._id,
+            ip: req.ip,
+            userAgent: req.get("user-agent") || "",
+            message: "Gmail changed after Google verification, OTP verification and explicit confirmation."
+        });
+
+        await sendProfileSecurityAlert(
+            oldGmail,
+            "Gmail address changed",
+            req,
+            `New Gmail address: ${newGmail}`
+        );
+
+        return res.json({
+            success: true,
+            message: "Gmail updated successfully.",
+            gmail: newGmail
+        });
+
+    } catch (error) {
+        if (error.code === 11000) {
+            return res.status(409).json({
+                success: false,
+                message: "This Gmail is already registered."
+            });
+        }
+
+        console.error("Gmail confirmation error:", error);
+
+        return res.status(500).json({
+            success: false,
+            message: "Gmail update failed."
+        });
+    }
+});
 // REQUEST PASSWORD CHANGE OTP
 app.post("/api/app/profile/password/request-otp", profileOtpLimiter, requireAppUser, async (req, res) => {
     try {
@@ -2354,11 +2769,28 @@ async function startServer() {
         } else {
             console.log("captcha_tickets collection already exists");
         }
-
         captchaTickets = db.collection("captcha_tickets");
+        const grantCollections = await db.listCollections(
+            { name: "gmail_change_grants" },
+            { nameOnly: true }
+        ).toArray();
 
+        if (grantCollections.length === 0) {
+            await db.createCollection("gmail_change_grants");
+        }
+
+        gmailChangeGrants = db.collection("gmail_change_grants");
+
+        await gmailChangeGrants.createIndex(
+            { tokenHash: 1 },
+            { unique: true, name: "gmail_grant_token_hash" }
+        );
+
+        await gmailChangeGrants.createIndex(
+            { expiresAt: 1 },
+            { expireAfterSeconds: 0, name: "gmail_grant_expiry" }
+        );
         // PROFILE OTP COLLECTION
-
         const profileOtpCollections = await db.listCollections(
             { name: "profile_otps" },
             { nameOnly: true }
