@@ -6,7 +6,25 @@ const { MongoClient, ObjectId } = require("mongodb");
 const nodemailer = require("nodemailer");
 const { rateLimit } = require("express-rate-limit");
 const { OAuth2Client } = require("google-auth-library");
+const { v2: cloudinary } = require("cloudinary");
+
 require("dotenv").config();
+
+cloudinary.config({
+    cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
+    api_key: process.env.CLOUDINARY_API_KEY,
+    api_secret: process.env.CLOUDINARY_API_SECRET,
+    secure: true
+});
+
+if (
+    !process.env.CLOUDINARY_CLOUD_NAME ||
+    !process.env.CLOUDINARY_API_KEY ||
+    !process.env.CLOUDINARY_API_SECRET
+) {
+    console.error("Cloudinary configuration is missing.");
+    process.exit(1);
+}
 
 const app = express();
 const googleAuthClient = new OAuth2Client();
@@ -762,7 +780,43 @@ async function verifyCaptcha(token, ip) {
         };
     }
 }
+async function uploadProfilePhoto(photo) {
+    const value = String(photo || "").trim();
 
+    if (!value) return "";
+
+    const cloudName = String(
+        process.env.CLOUDINARY_CLOUD_NAME || ""
+    ).trim();
+
+    const cloudinaryPrefix =
+        `https://res.cloudinary.com/${cloudName}/image/upload/`;
+
+    // Already a Cloudinary URL
+    if (
+        cloudName &&
+        value.toLowerCase().startsWith(
+            cloudinaryPrefix.toLowerCase()
+        )
+    ) {
+        return value;
+    }
+
+    if (!isValidAndroidPhoto(value)) {
+        throw new Error("Invalid profile photo format.");
+    }
+
+    const result = await cloudinary.uploader.upload(value, {
+        folder: "docu_easy/profile_photos",
+        resource_type: "image"
+    });
+
+    if (!result || !result.secure_url) {
+        throw new Error("Cloudinary upload failed.");
+    }
+
+    return result.secure_url;
+}
 // ==========================================
 // ANDROID CAPTCHA TICKET
 // ==========================================
@@ -1188,17 +1242,6 @@ async function handleRegister(req, res, options = {}) {
                 message: "Your details match multiple previous accounts. Please contact admin."
             });
         }
-
-        // ======================================
-        // ACCOUNT STATUS
-        //
-        // Deleted account = ACCOUNT_HOLD
-        // New account = ACTIVE
-        //
-        // ACCOUNT_HOLD = ADMIN CONTROLLED
-        // NO AUTOMATIC ACTIVATION
-        // ======================================
-
         const isDeletedAccount = deletedMatches.length === 1;
 
         const accountStatus = isDeletedAccount
@@ -1210,7 +1253,9 @@ async function handleRegister(req, res, options = {}) {
         // ======================================
         // HASH PASSWORD
         // ======================================
-
+        const photoUrl = finalPhoto
+            ? await uploadProfilePhoto(finalPhoto)
+            : "";
         const hashedPassword = await bcrypt.hash(
             String(finalPassword),
             12
@@ -1225,7 +1270,7 @@ async function handleRegister(req, res, options = {}) {
             number: cleanNumber,
             gmail: cleanGmail,
             password: hashedPassword,
-            photo: finalPhoto,
+            photo: photoUrl,
 
             blocked: false,
             status: accountStatus,
@@ -1874,7 +1919,7 @@ app.get("/api/app/profile", requireAppUser, async (req, res) => {
 app.post("/api/app/profile/photo", requireAppUser, async (req, res) => {
     try {
         const photo = req.body.photo;
-
+        const photoUrl = await uploadProfilePhoto(photo);
         if (!isValidAndroidPhoto(photo)) {
             return res.status(400).json({
                 success: false,
@@ -1886,7 +1931,7 @@ app.post("/api/app/profile/photo", requireAppUser, async (req, res) => {
             { _id: req.appUser._id },
             {
                 $set: {
-                    photo,
+                    photo: photoUrl,
                     photoUpdatedAt: new Date()
                 }
             }
@@ -1913,7 +1958,8 @@ app.post("/api/app/profile/photo", requireAppUser, async (req, res) => {
 
         return res.json({
             success: true,
-            message: "Profile photo updated successfully."
+            message: "Profile photo updated successfully.",
+            photo: photoUrl
         });
 
     } catch (error) {
