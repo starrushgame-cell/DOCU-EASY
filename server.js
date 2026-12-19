@@ -67,6 +67,7 @@ let profileOtps;
 let deleteDb = null;
 let deletedUsers = null;
 let gmailChangeGrants;
+let walletCredits;
 // ==========================================
 // SECURITY AND TIMING CONSTANTS
 // ==========================================
@@ -427,6 +428,12 @@ function getIdentifier(user, fallback = "") {
 }
 
 function safeUser(user) {
+    const walletBalancePaise =
+        Number.isSafeInteger(user.walletBalancePaise) &&
+            user.walletBalancePaise >= 0
+            ? user.walletBalancePaise
+            : 0;
+
     return {
         id: user._id.toString(),
         name: user.name,
@@ -434,7 +441,11 @@ function safeUser(user) {
         gmail: user.gmail,
         photo: user.photo || "",
         status: user.status || "ACTIVE",
-        createdAt: user.createdAt
+        createdAt: user.createdAt,
+
+        // Wallet
+        walletBalancePaise,
+        walletBalance: walletBalancePaise / 100
     };
 }
 
@@ -1315,7 +1326,7 @@ async function handleRegister(req, res, options = {}) {
             holdReason: isDeletedAccount
                 ? "Previously deleted account matched. Admin approval required."
                 : "",
-
+            walletBalancePaise: 0,
             createdAt: now
         };
 
@@ -2645,6 +2656,255 @@ app.post("/api/app/profile/password/verify-otp", requireAppUser, async (req, res
     }
 });
 // ==========================================
+// ANDROID WALLET BALANCE
+// ==========================================
+
+app.get("/api/app/wallet", requireAppUser, async (req, res) => {
+    try {
+        const user = await users.findOne({
+            _id: req.appUser._id
+        });
+
+        if (!user || !isAccountActive(user)) {
+            return res.status(403).json({
+                success: false,
+                message: "Account is not active."
+            });
+        }
+
+        const balancePaise =
+            Number.isSafeInteger(user.walletBalancePaise) &&
+                user.walletBalancePaise >= 0
+                ? user.walletBalancePaise
+                : 0;
+
+        return res.json({
+            success: true,
+            currency: "INR",
+            currencySymbol: "₹",
+            walletBalancePaise: balancePaise,
+            walletBalance: balancePaise / 100,
+            formattedBalance: `₹${(balancePaise / 100).toFixed(2)}`
+        });
+
+    } catch (error) {
+        console.error("Wallet balance error:", error);
+
+        return res.status(500).json({
+            success: false,
+            message: "Unable to load wallet balance."
+        });
+    }
+});
+// ==========================================
+// INTERNAL WALLET CREDIT
+// TRANSACTION SERVER ONLY
+// ==========================================
+
+function verifyWalletCreditSecret(suppliedSecret) {
+    const configuredSecret = String(
+        process.env.WALLET_CREDIT_SECRET || ""
+    );
+
+    const supplied = String(suppliedSecret || "");
+
+    if (
+        configuredSecret.length < 32 ||
+        supplied.length !== configuredSecret.length
+    ) {
+        return false;
+    }
+
+    const expectedBuffer = Buffer.from(configuredSecret);
+    const suppliedBuffer = Buffer.from(supplied);
+
+    return (
+        expectedBuffer.length === suppliedBuffer.length &&
+        crypto.timingSafeEqual(expectedBuffer, suppliedBuffer)
+    );
+}
+
+app.post(
+    "/api/internal/wallet/credit",
+    async (req, res) => {
+        let session;
+
+        try {
+            if (!verifyWalletCreditSecret(
+                req.get("x-wallet-secret")
+            )) {
+                return res.status(401).json({
+                    success: false,
+                    message: "Unauthorized."
+                });
+            }
+
+            const transactionId = String(
+                req.body.transactionId || ""
+            ).trim();
+
+            const userId = String(
+                req.body.userId || ""
+            ).trim();
+
+            const amountPaise = req.body.amountPaise;
+
+            if (
+                !/^[a-zA-Z0-9_-]{8,128}$/.test(transactionId) ||
+                !ObjectId.isValid(userId) ||
+                !Number.isSafeInteger(amountPaise) ||
+                amountPaise <= 0
+            ) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Invalid wallet credit details."
+                });
+            }
+
+            // Check whether this transaction was already credited.
+            const existingCredit = await walletCredits.findOne({
+                transactionId
+            });
+
+            if (existingCredit) {
+                if (
+                    String(existingCredit.userId) !== userId ||
+                    existingCredit.amountPaise !== amountPaise
+                ) {
+                    return res.status(409).json({
+                        success: false,
+                        message: "Transaction ID conflict."
+                    });
+                }
+
+                return res.json({
+                    success: true,
+                    alreadyCredited: true,
+                    transactionId,
+                    message: "This transaction was already credited."
+                });
+            }
+
+            session = client.startSession();
+
+            let finalBalancePaise = null;
+
+            await session.withTransaction(async () => {
+                // Unique transaction ID prevents duplicate credits.
+                await walletCredits.insertOne({
+                    transactionId,
+                    userId,
+                    amountPaise,
+                    status: "CREDITED",
+                    createdAt: new Date()
+                }, { session });
+
+                const update = await users.updateOne(
+                    {
+                        _id: new ObjectId(userId)
+                    },
+                    {
+                        $inc: {
+                            walletBalancePaise: amountPaise
+                        },
+                        $set: {
+                            walletUpdatedAt: new Date()
+                        }
+                    },
+                    { session }
+                );
+
+                if (update.matchedCount !== 1) {
+                    throw new Error("WALLET_USER_NOT_FOUND");
+                }
+
+                const updatedUser = await users.findOne(
+                    {
+                        _id: new ObjectId(userId)
+                    },
+                    {
+                        session,
+                        projection: {
+                            walletBalancePaise: 1
+                        }
+                    }
+                );
+
+                finalBalancePaise =
+                    updatedUser.walletBalancePaise;
+            }, {
+                readConcern: { level: "snapshot" },
+                writeConcern: { w: "majority" }
+            });
+
+            return res.json({
+                success: true,
+                alreadyCredited: false,
+                transactionId,
+                amountPaise,
+                walletBalancePaise: finalBalancePaise,
+                walletBalance: finalBalancePaise / 100,
+                message: "Wallet credited successfully."
+            });
+
+        } catch (error) {
+            // A concurrent request may have inserted the same transaction.
+            if (error.code === 11000) {
+                try {
+                    const existing = await walletCredits.findOne({
+                        transactionId: String(
+                            req.body.transactionId || ""
+                        ).trim()
+                    });
+
+                    if (
+                        existing &&
+                        String(existing.userId) ===
+                        String(req.body.userId || "") &&
+                        existing.amountPaise === req.body.amountPaise
+                    ) {
+                        return res.json({
+                            success: true,
+                            alreadyCredited: true,
+                            transactionId: existing.transactionId,
+                            message: "This transaction was already credited."
+                        });
+                    }
+                } catch (lookupError) {
+                    console.error(
+                        "Wallet duplicate lookup error:",
+                        lookupError.message
+                    );
+                }
+
+                return res.status(409).json({
+                    success: false,
+                    message: "Duplicate transaction or transaction conflict."
+                });
+            }
+
+            if (error.message === "WALLET_USER_NOT_FOUND") {
+                return res.status(404).json({
+                    success: false,
+                    message: "Wallet user not found."
+                });
+            }
+
+            console.error("Wallet credit error:", error);
+
+            return res.status(500).json({
+                success: false,
+                message: "Wallet credit failed."
+            });
+
+        } finally {
+            if (session) {
+                await session.endSession();
+            }
+        }
+    }
+);
+// ==========================================
 // UNKNOWN ROUTES
 // ==========================================
 app.use((req, res) => {
@@ -2676,7 +2936,26 @@ async function startServer() {
 
         users = db.collection("users");
         securityLogs = db.collection("security_logs");
+        // WALLET CREDIT LEDGER
 
+        walletCredits = db.collection("wallet_credits");
+
+        await walletCredits.createIndex(
+            { transactionId: 1 },
+            {
+                unique: true,
+                name: "unique_wallet_transaction_id"
+            }
+        );
+
+        await walletCredits.createIndex(
+            { userId: 1, createdAt: -1 },
+            {
+                name: "wallet_user_history"
+            }
+        );
+
+        console.log("Wallet Credit Ledger: ENABLED");
         console.log("MAIN MongoDB connected:", dbName);
 
         // SEPARATE DELETE BACKUP DATABASE
