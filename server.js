@@ -78,7 +78,6 @@ const MAX_ANDROID_PHOTO_LENGTH = 7 * 1024 * 1024;
 const CAPTCHA_TICKET_LIFETIME = 3 * 60 * 1000;
 const RECAPTCHA_HOSTNAME =
     process.env.RECAPTCHA_HOSTNAME || "docu-easy.onrender.com";
-const PROFILE_TOKEN_LIFETIME = 30 * 24 * 60 * 60 * 1000;
 const PROFILE_OTP_LIFETIME = 5 * 60 * 1000;
 const PROFILE_OTP_MAX_ATTEMPTS = 5;
 const PROFILE_TOKEN_SECRET = process.env.PROFILE_TOKEN_SECRET;
@@ -101,11 +100,38 @@ const profileOtpLimiter = rateLimit({
     }
 });
 
-function createProfileToken(user) {
+// ANDROID: ONE ACTIVE DEVICE PER USER.
+// Every successful Android login increments tokenVersion,
+// immediately invalidating the previous device token.
+async function createProfileToken(user) {
+    const result = await users.findOneAndUpdate(
+        {
+            _id: user._id,
+            status: "ACTIVE",
+            blocked: { $nin: [true, "true"] }
+        },
+        {
+            $inc: { tokenVersion: 1 },
+            $set: { lastAppLoginAt: new Date() }
+        },
+        { returnDocument: "after" }
+    );
+
+    // Compatible with MongoDB Node driver versions that return either
+    // the document directly or a ModifyResult containing .value.
+    const activeUser = result && Object.prototype.hasOwnProperty.call(result, "value")
+        ? result.value
+        : result;
+
+    if (!activeUser || !isAccountActive(activeUser)) {
+        throw new Error("Account is no longer active. Login was cancelled.");
+    }
+
     const payload = {
-        sub: String(user._id),
-        exp: Date.now() + PROFILE_TOKEN_LIFETIME,
-        ver: Number(user.tokenVersion || 0)
+        sub: String(activeUser._id),
+        // No fixed expiry: this token stays valid until a new device login,
+        // user logout, admin force logout, or account block increments tokenVersion.
+        ver: Number(activeUser.tokenVersion || 0)
     };
 
     const encoded = Buffer
@@ -154,9 +180,16 @@ function verifyProfileToken(token) {
 
         if (
             !payload.sub ||
-            !ObjectId.isValid(payload.sub) ||
-            !Number.isFinite(payload.exp) ||
-            payload.exp <= Date.now()
+            !ObjectId.isValid(payload.sub)
+        ) {
+            return null;
+        }
+
+        // Old tokens carrying exp remain supported until their original expiry.
+        // New Android tokens omit exp and are revoked through tokenVersion.
+        if (
+            payload.exp !== undefined &&
+            (!Number.isFinite(payload.exp) || payload.exp <= Date.now())
         ) {
             return null;
         }
@@ -204,6 +237,7 @@ async function requireAppUser(req, res, next) {
         }
 
         req.appUser = user;
+        req.appTokenPayload = payload;
         next();
 
     } catch (error) {
@@ -1755,7 +1789,7 @@ async function handleLogin(req, res, options = {}) {
                 message: "Login successful.",
                 user: safeUser(refreshedUser),
                 ...(options.issueAppToken
-                    ? { accessToken: createProfileToken(refreshedUser) }
+                    ? { accessToken: await createProfileToken(refreshedUser) }
                     : {})
             });
         }
@@ -1817,7 +1851,7 @@ async function handleLogin(req, res, options = {}) {
             message: "Login successful.",
             user: safeUser(activeUser),
             ...(options.issueAppToken
-                ? { accessToken: createProfileToken(activeUser) }
+                ? { accessToken: await createProfileToken(activeUser) }
                 : {})
         });
 
@@ -1884,6 +1918,64 @@ app.post("/api/app/login", loginLimiter, async (req, res) => {
         return res.status(500).json({
             success: false,
             message: "Login failed."
+        });
+    }
+});
+
+/* ANDROID SESSION VALIDATION */
+app.get("/api/app/session", requireAppUser, (req, res) => {
+    return res.json({
+        success: true,
+        message: "Session is active."
+    });
+});
+
+/* ANDROID LOGOUT - REVOKE ONLY THE CURRENT TOKEN */
+app.post("/api/app/logout", requireAppUser, async (req, res) => {
+    try {
+        const tokenVersion = Number(req.appTokenPayload?.ver || 0);
+
+        const result = await users.updateOne(
+            {
+                _id: req.appUser._id,
+                tokenVersion: { $in: [tokenVersion, null] }
+            },
+            {
+                $inc: { tokenVersion: 1 },
+                $set: { lastAppLogoutAt: new Date() }
+            }
+        );
+
+        if (result.matchedCount !== 1) {
+            return res.status(401).json({
+                success: false,
+                message: "This device session is no longer active."
+            });
+        }
+
+        await logSecurity({
+            event: "APP_LOGOUT",
+            identifier: getIdentifier(req.appUser),
+            gmail: req.appUser.gmail,
+            number: req.appUser.number,
+            name: req.appUser.name,
+            userId: req.appUser._id,
+            ip: req.ip,
+            userAgent: req.get("user-agent") || "",
+            message: "User logged out from the current Android device."
+        });
+
+        return res.json({
+            success: true,
+            message: "Logged out from this device."
+        });
+
+    } catch (error) {
+        console.error("Android logout error:", error);
+
+        return res.status(500).json({
+            success: false,
+            message: "Logout failed."
         });
     }
 });
