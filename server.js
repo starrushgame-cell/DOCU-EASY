@@ -2775,7 +2775,7 @@ app.post("/api/internal/wallet/debit", async (req, res) => {
         ? new ObjectId(userId)
         : userId;
 
-    const session = mongoClient.startSession();
+    const session = client.startSession();
 
     try {
         let outcome;
