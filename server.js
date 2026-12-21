@@ -68,6 +68,8 @@ let deleteDb = null;
 let deletedUsers = null;
 let gmailChangeGrants;
 let walletCredits;
+let panApplications;
+let walletDebits;
 // ==========================================
 // SECURITY AND TIMING CONSTANTS
 // ==========================================
@@ -2724,6 +2726,204 @@ function verifyWalletCreditSecret(suppliedSecret) {
     );
 }
 
+function verifyPanWalletSecret(suppliedSecret) {
+    const expected = process.env.PAN_WALLET_SECRET;
+
+    if (
+        typeof expected !== "string" ||
+        expected.length < 32 ||
+        typeof suppliedSecret !== "string"
+    ) {
+        return false;
+    }
+
+    const expectedBuffer = Buffer.from(expected);
+    const suppliedBuffer = Buffer.from(suppliedSecret);
+
+    return (
+        expectedBuffer.length === suppliedBuffer.length &&
+        crypto.timingSafeEqual(expectedBuffer, suppliedBuffer)
+    );
+}
+
+app.post("/api/internal/wallet/debit", async (req, res) => {
+    if (!verifyPanWalletSecret(req.headers["x-wallet-secret"])) {
+        return res.status(401).json({
+            success: false,
+            message: "Unauthorized wallet request."
+        });
+    }
+
+    const { userId, transactionId, amountPaise, description } =
+        req.body || {};
+
+    if (
+        typeof userId !== "string" ||
+        !userId.trim() ||
+        typeof transactionId !== "string" ||
+        !/^PAN_[a-zA-Z0-9_-]{16,110}$/.test(transactionId) ||
+        !Number.isSafeInteger(amountPaise) ||
+        amountPaise !== 16000
+    ) {
+        return res.status(400).json({
+            success: false,
+            message: "Invalid wallet debit request."
+        });
+    }
+
+    const parsedUserId = ObjectId.isValid(userId)
+        ? new ObjectId(userId)
+        : userId;
+
+    const session = mongoClient.startSession();
+
+    try {
+        let outcome;
+
+        await session.withTransaction(async () => {
+            const existing = await walletDebits.findOne(
+                { transactionId },
+                { session }
+            );
+
+            if (existing) {
+                if (
+                    String(existing.userId) !== String(parsedUserId) ||
+                    existing.amountPaise !== amountPaise
+                ) {
+                    throw new Error("TRANSACTION_CONFLICT");
+                }
+
+                outcome = {
+                    alreadyDebited: true,
+                    balancePaise: null
+                };
+
+                return;
+            }
+
+            const debitResult = await users.updateOne(
+                {
+                    _id: parsedUserId,
+                    walletBalancePaise: { $gte: amountPaise }
+                },
+                {
+                    $inc: {
+                        walletBalancePaise: -amountPaise
+                    }
+                },
+                { session }
+            );
+
+            if (debitResult.modifiedCount !== 1) {
+                const userExists = await users.findOne(
+                    { _id: parsedUserId },
+                    {
+                        projection: { _id: 1 },
+                        session
+                    }
+                );
+
+                if (!userExists) {
+                    throw new Error("USER_NOT_FOUND");
+                }
+
+                throw new Error("INSUFFICIENT_BALANCE");
+            }
+
+            await walletDebits.insertOne(
+                {
+                    transactionId,
+                    userId: parsedUserId,
+                    amountPaise,
+                    description: "New PAN Card",
+                    type: "DEBIT",
+                    createdAt: new Date()
+                },
+                { session }
+            );
+
+            const updatedUser = await users.findOne(
+                { _id: parsedUserId },
+                {
+                    projection: { walletBalancePaise: 1 },
+                    session
+                }
+            );
+
+            outcome = {
+                alreadyDebited: false,
+                balancePaise: updatedUser.walletBalancePaise
+            };
+        });
+
+        return res.json({
+            success: true,
+            message: outcome.alreadyDebited
+                ? "This transaction was already debited."
+                : "Wallet debited successfully.",
+            transactionId,
+            amountPaise,
+            amountRupees: 160,
+            alreadyDebited: outcome.alreadyDebited,
+            walletBalancePaise: outcome.balancePaise
+        });
+
+    } catch (error) {
+        if (error.code === 11000) {
+            const existing = await walletDebits.findOne({
+                transactionId
+            });
+
+            if (
+                existing &&
+                String(existing.userId) === String(parsedUserId) &&
+                existing.amountPaise === amountPaise
+            ) {
+                return res.json({
+                    success: true,
+                    message: "Transaction already debited.",
+                    transactionId,
+                    amountPaise,
+                    amountRupees: 160,
+                    alreadyDebited: true
+                });
+            }
+        }
+
+        if (error.message === "INSUFFICIENT_BALANCE") {
+            return res.status(402).json({
+                success: false,
+                message: "Insufficient wallet balance."
+            });
+        }
+
+        if (error.message === "USER_NOT_FOUND") {
+            return res.status(404).json({
+                success: false,
+                message: "User account not found."
+            });
+        }
+
+        if (error.message === "TRANSACTION_CONFLICT") {
+            return res.status(409).json({
+                success: false,
+                message: "Transaction ID conflict."
+            });
+        }
+
+        console.error("PAN wallet debit error:", error);
+
+        return res.status(500).json({
+            success: false,
+            message: "Wallet debit failed."
+        });
+
+    } finally {
+        await session.endSession();
+    }
+});
+
 app.post(
     "/api/internal/wallet/credit",
     async (req, res) => {
@@ -2936,9 +3136,11 @@ async function startServer() {
 
         users = db.collection("users");
         securityLogs = db.collection("security_logs");
+        walletCredits = db.collection("wallet_credits");
         // WALLET CREDIT LEDGER
 
-        walletCredits = db.collection("wallet_credits");
+        panApplications = db.collection("pan_applications");
+        walletDebits = db.collection("wallet_debits");
 
         await walletCredits.createIndex(
             { transactionId: 1 },
@@ -2954,7 +3156,36 @@ async function startServer() {
                 name: "wallet_user_history"
             }
         );
+        await panApplications.createIndex(
+            { applicationId: 1 },
+            {
+                unique: true,
+                name: "unique_pan_application_id"
+            }
+        );
 
+        await panApplications.createIndex(
+            { userId: 1, requestId: 1 },
+            {
+                unique: true,
+                name: "unique_pan_user_request"
+            }
+        );
+
+        await walletDebits.createIndex(
+            { transactionId: 1 },
+            {
+                unique: true,
+                name: "unique_wallet_debit_transaction"
+            }
+        );
+
+        await walletDebits.createIndex(
+            { userId: 1, createdAt: -1 },
+            {
+                name: "wallet_debit_user_history"
+            }
+        );
         console.log("Wallet Credit Ledger: ENABLED");
         console.log("MAIN MongoDB connected:", dbName);
 
