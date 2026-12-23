@@ -68,7 +68,7 @@ let deleteDb = null;
 let deletedUsers = null;
 let gmailChangeGrants;
 let walletCredits;
-let panApplications;
+
 let walletDebits;
 // ==========================================
 // SECURITY AND TIMING CONSTANTS
@@ -3126,6 +3126,14 @@ async function startServer() {
                 "PROFILE_TOKEN_SECRET is missing or too short. Use at least 32 characters."
             );
         }
+        if (
+            !process.env.PAN_WALLET_SECRET ||
+            process.env.PAN_WALLET_SECRET.length < 32
+        ) {
+            throw new Error(
+                "PAN_WALLET_SECRET is missing or too short."
+            );
+        }
         const dbName = process.env.DB_NAME || "docu_easy";
 
         // MAIN DATABASE
@@ -3139,7 +3147,6 @@ async function startServer() {
         walletCredits = db.collection("wallet_credits");
         // WALLET CREDIT LEDGER
 
-        panApplications = db.collection("pan_applications");
         walletDebits = db.collection("wallet_debits");
 
         await walletCredits.createIndex(
@@ -3156,21 +3163,22 @@ async function startServer() {
                 name: "wallet_user_history"
             }
         );
-        await panApplications.createIndex(
-            { applicationId: 1 },
-            {
-                unique: true,
-                name: "unique_pan_application_id"
-            }
-        );
+        // panApplications = db.collection("pan_applications");
+        // await panApplications.createIndex(
+        //     { applicationId: 1 },
+        //     {
+        //         unique: true,
+        //         name: "unique_pan_application_id"
+        //     }
+        //);
 
-        await panApplications.createIndex(
-            { userId: 1, requestId: 1 },
-            {
-                unique: true,
-                name: "unique_pan_user_request"
-            }
-        );
+        // await panApplications.createIndex(
+        //     { userId: 1, requestId: 1 },
+        //     {
+        //         unique: true,
+        //         name: "unique_pan_user_request"
+        //     }
+        // );
 
         await walletDebits.createIndex(
             { transactionId: 1 },
