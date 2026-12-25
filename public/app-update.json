@@ -1,6 +1,6 @@
 {
-    "versionCode": 11,
-    "versionName": "1.0.10",
+    "versionCode": 12,
+    "versionName": "1.0.11",
     "apkUrl": "https://docu-easy.onrender.com/apk/DOCUEASY.apk",
     "releaseNotes": "Bug fixes and performance improvements.",
     "forceUpdate": false
