@@ -833,7 +833,7 @@ async function uploadProfilePhoto(photo) {
     if (!value) return "";
 
     const cloudName = String(
-        process.env.CLOUDINARY_CLOUD_NAME || ""
+        process.env.PROFILE_CLOUDINARY_CLOUD_NAME || ""
     ).trim();
 
     const cloudinaryPrefix =
@@ -853,7 +853,7 @@ async function uploadProfilePhoto(photo) {
         throw new Error("Invalid profile photo format.");
     }
 
-    const result = await cloudinary.uploader.upload(value, {
+    const result = await profileCloudinary.uploader.upload(value, {
         folder: "docu_easy/profile_photos",
         resource_type: "image"
     });
@@ -2836,7 +2836,7 @@ app.post("/api/internal/wallet/debit", async (req, res) => {
                     transactionId,
                     userId: parsedUserId,
                     amountPaise,
-                    description: "New PAN Card",
+                    description: description || "New PAN Card",
                     type: "DEBIT",
                     createdAt: new Date()
                 },
