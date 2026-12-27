@@ -2835,11 +2835,21 @@ app.post("/api/internal/wallet/debit", async (req, res) => {
     let amountPaise;
     let description;
 
+    // NEW PAN CARD: ₹160
     if (/^PAN_[a-zA-Z0-9_-]{16,110}$/.test(transactionId)) {
 
         amountPaise = 16000;
         description = "New PAN Card";
 
+    // FAMILY AADHAAR: ₹100
+    } else if (
+        /^FAMILY_AADHAAR_[a-zA-Z0-9_-]{5,110}$/.test(transactionId)
+    ) {
+
+        amountPaise = 10000;
+        description = "Family Aadhaar";
+
+    // AADHAAR ADDRESS UPDATE: ₹100
     } else if (/^AADHAAR_[a-zA-Z0-9_-]{5,110}$/.test(transactionId)) {
 
         amountPaise = 10000;
