@@ -1942,7 +1942,59 @@ app.get("/api/app/session", requireAppUser, (req, res) => {
         message: "Session is active."
     });
 });
+// ==========================================
+// INTERNAL SESSION VERIFICATION
+// FAMILY AADHAAR SERVER
+// ==========================================
 
+function requireInternalAuthKey(req, res, next) {
+    const configuredKey = String(
+        process.env.FAMILY_AADHAAR_INTERNAL_KEY || ""
+    );
+
+    const suppliedKey = String(
+        req.get("x-internal-key") || ""
+    );
+
+    if (
+        configuredKey.length < 32 ||
+        suppliedKey.length !== configuredKey.length
+    ) {
+        return res.status(401).json({
+            success: false,
+            message: "Internal authentication failed."
+        });
+    }
+
+    const expected = Buffer.from(configuredKey);
+    const supplied = Buffer.from(suppliedKey);
+
+    if (
+        expected.length !== supplied.length ||
+        !crypto.timingSafeEqual(expected, supplied)
+    ) {
+        return res.status(401).json({
+            success: false,
+            message: "Internal authentication failed."
+        });
+    }
+
+    next();
+}
+
+app.get(
+    "/api/internal/family-aadhaar/verify-session",
+    requireInternalAuthKey,
+    requireAppUser,
+    (req, res) => {
+        return res.json({
+            success: true,
+            user: {
+                id: String(req.appUser._id)
+            }
+        });
+    }
+);
 /* ANDROID LOGOUT - REVOKE ONLY THE CURRENT TOKEN */
 app.post("/api/app/logout", requireAppUser, async (req, res) => {
     try {
