@@ -2747,6 +2747,7 @@ function verifyPanWalletSecret(suppliedSecret) {
 }
 
 app.post("/api/internal/wallet/debit", async (req, res) => {
+
     if (!verifyPanWalletSecret(req.headers["x-wallet-secret"])) {
         return res.status(401).json({
             success: false,
@@ -2754,20 +2755,49 @@ app.post("/api/internal/wallet/debit", async (req, res) => {
         });
     }
 
-    const { userId, transactionId, amountPaise, description } =
-        req.body || {};
+    const body = req.body || {};
 
-    if (
-        typeof userId !== "string" ||
-        !userId.trim() ||
-        typeof transactionId !== "string" ||
-        !/^PAN_[a-zA-Z0-9_-]{16,110}$/.test(transactionId) ||
-        !Number.isSafeInteger(amountPaise) ||
-        amountPaise !== 16000
-    ) {
+    const userId = typeof body.userId === "string"
+        ? body.userId.trim()
+        : "";
+
+    const transactionId = typeof body.transactionId === "string"
+        ? body.transactionId.trim()
+        : "";
+
+    if (!userId || !transactionId) {
+        console.error("WALLET DEBIT INVALID PAYLOAD:", {
+            userIdType: typeof body.userId,
+            hasUserId: Boolean(userId),
+            transactionIdType: typeof body.transactionId,
+            hasTransactionId: Boolean(transactionId)
+        });
+
         return res.status(400).json({
             success: false,
-            message: "Invalid wallet debit request."
+            message: "Wallet debit request is missing userId or transactionId."
+        });
+    }
+
+    // Determine fixed fee from transaction prefix.
+    let amountPaise;
+    let description;
+
+    if (/^PAN_[a-zA-Z0-9_-]{16,110}$/.test(transactionId)) {
+
+        amountPaise = 16000;
+        description = "New PAN Card";
+
+    } else if (/^AADHAAR_[a-zA-Z0-9_-]{5,110}$/.test(transactionId)) {
+
+        amountPaise = 10000;
+        description = "Aadhaar Address Update";
+
+    } else {
+
+        return res.status(400).json({
+            success: false,
+            message: "Invalid wallet transaction ID."
         });
     }
 
@@ -2778,15 +2808,19 @@ app.post("/api/internal/wallet/debit", async (req, res) => {
     const session = client.startSession();
 
     try {
+
         let outcome;
 
         await session.withTransaction(async () => {
+
             const existing = await walletDebits.findOne(
                 { transactionId },
                 { session }
             );
 
+            // Prevent duplicate debit.
             if (existing) {
+
                 if (
                     String(existing.userId) !== String(parsedUserId) ||
                     existing.amountPaise !== amountPaise
@@ -2802,10 +2836,13 @@ app.post("/api/internal/wallet/debit", async (req, res) => {
                 return;
             }
 
+            // Atomic wallet balance deduction.
             const debitResult = await users.updateOne(
                 {
                     _id: parsedUserId,
-                    walletBalancePaise: { $gte: amountPaise }
+                    walletBalancePaise: {
+                        $gte: amountPaise
+                    }
                 },
                 {
                     $inc: {
@@ -2816,6 +2853,7 @@ app.post("/api/internal/wallet/debit", async (req, res) => {
             );
 
             if (debitResult.modifiedCount !== 1) {
+
                 const userExists = await users.findOne(
                     { _id: parsedUserId },
                     {
@@ -2831,12 +2869,13 @@ app.post("/api/internal/wallet/debit", async (req, res) => {
                 throw new Error("INSUFFICIENT_BALANCE");
             }
 
+            // Save debit transaction.
             await walletDebits.insertOne(
                 {
                     transactionId,
                     userId: parsedUserId,
                     amountPaise,
-                    description: description || "New PAN Card",
+                    description,
                     type: "DEBIT",
                     createdAt: new Date()
                 },
@@ -2846,7 +2885,9 @@ app.post("/api/internal/wallet/debit", async (req, res) => {
             const updatedUser = await users.findOne(
                 { _id: parsedUserId },
                 {
-                    projection: { walletBalancePaise: 1 },
+                    projection: {
+                        walletBalancePaise: 1
+                    },
                     session
                 }
             );
@@ -2855,6 +2896,7 @@ app.post("/api/internal/wallet/debit", async (req, res) => {
                 alreadyDebited: false,
                 balancePaise: updatedUser.walletBalancePaise
             };
+
         });
 
         return res.json({
@@ -2862,15 +2904,19 @@ app.post("/api/internal/wallet/debit", async (req, res) => {
             message: outcome.alreadyDebited
                 ? "This transaction was already debited."
                 : "Wallet debited successfully.",
+
             transactionId,
             amountPaise,
-            amountRupees: 160,
+            amountRupees: amountPaise / 100,
+            description,
             alreadyDebited: outcome.alreadyDebited,
             walletBalancePaise: outcome.balancePaise
         });
 
     } catch (error) {
+
         if (error.code === 11000) {
+
             const existing = await walletDebits.findOne({
                 transactionId
             });
@@ -2885,7 +2931,7 @@ app.post("/api/internal/wallet/debit", async (req, res) => {
                     message: "Transaction already debited.",
                     transactionId,
                     amountPaise,
-                    amountRupees: 160,
+                    amountRupees: amountPaise / 100,
                     alreadyDebited: true
                 });
             }
@@ -2912,7 +2958,7 @@ app.post("/api/internal/wallet/debit", async (req, res) => {
             });
         }
 
-        console.error("PAN wallet debit error:", error);
+        console.error("WALLET DEBIT ERROR:", error);
 
         return res.status(500).json({
             success: false,
@@ -2920,7 +2966,9 @@ app.post("/api/internal/wallet/debit", async (req, res) => {
         });
 
     } finally {
+
         await session.endSession();
+
     }
 });
 
