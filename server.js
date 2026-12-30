@@ -2067,20 +2067,29 @@ function requireAadhaarNumberUpdateAuthKey(req, res, next) {
 }
 app.get(
     "/api/internal/aadhaar-number-update/verify-session",
+
     (req, res, next) => {
         console.log(
-            `[ANU VERIFY] stage=REQUEST_RECEIVED method=${req.method}`
+            "[ANU VERIFY] stage=REQUEST_RECEIVED"
         );
         next();
     },
+
     requireAadhaarNumberUpdateAuthKey,
+
     (req, res, next) => {
-        console.log("[ANU VERIFY] stage=INTERNAL_KEY_PASSED");
+        console.log(
+            "[ANU VERIFY] stage=INTERNAL_KEY_PASSED"
+        );
         next();
     },
+
     requireAppUser,
+
     (req, res) => {
-        console.log("[ANU VERIFY] stage=SESSION_VERIFIED");
+        console.log(
+            "[ANU VERIFY] stage=SESSION_VERIFIED"
+        );
 
         return res.json({
             success: true,
