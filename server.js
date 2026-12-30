@@ -1995,6 +1995,60 @@ app.get(
         });
     }
 );
+// ==========================================
+// INTERNAL SESSION VERIFICATION
+// AADHAAR NUMBER UPDATE SERVER
+// ==========================================
+
+function requireAadhaarNumberUpdateAuthKey(req, res, next) {
+    const configuredKey = String(
+        process.env.AADHAAR_NUMBER_UPDATE_AUTH_KEY || ""
+    );
+
+    const suppliedKey = String(
+        req.get("x-internal-key") || ""
+    );
+
+    if (
+        configuredKey.length < 32 ||
+        suppliedKey.length !== configuredKey.length
+    ) {
+        return res.status(401).json({
+            success: false,
+            message: "Internal authentication failed."
+        });
+    }
+
+    const expected = Buffer.from(configuredKey);
+    const supplied = Buffer.from(suppliedKey);
+
+    if (
+        expected.length !== supplied.length ||
+        !crypto.timingSafeEqual(expected, supplied)
+    ) {
+        return res.status(401).json({
+            success: false,
+            message: "Internal authentication failed."
+        });
+    }
+
+    next();
+}
+
+app.get(
+    "/api/internal/aadhaar-number-update/verify-session",
+    requireAadhaarNumberUpdateAuthKey,
+    requireAppUser,
+    (req, res) => {
+        return res.json({
+            success: true,
+            user: {
+                id: String(req.appUser._id),
+                name: String(req.appUser.name || "")
+            }
+        });
+    }
+);
 /* ANDROID LOGOUT - REVOKE ONLY THE CURRENT TOKEN */
 app.post("/api/app/logout", requireAppUser, async (req, res) => {
     try {
