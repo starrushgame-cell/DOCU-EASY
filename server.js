@@ -2000,6 +2000,7 @@ app.get(
 // AADHAAR NUMBER UPDATE SERVER
 // ==========================================
 function requireAadhaarNumberUpdateAuthKey(req, res, next) {
+
     const requestId = crypto.randomUUID();
 
     const configuredKey = String(
@@ -2010,15 +2011,20 @@ function requireAadhaarNumberUpdateAuthKey(req, res, next) {
         req.get("x-internal-key") || ""
     ).trim();
 
-    console.log(`[ANU AUTH] id=${requestId} stage=START`);
     console.log(
-        `[ANU AUTH] id=${requestId} configuredKeyPresent=${Boolean(configuredKey)}`
+        `[ANU AUTH] id=${requestId} stage=START`
     );
+
     console.log(
-        `[ANU AUTH] id=${requestId} suppliedKeyPresent=${Boolean(suppliedKey)}`
+        `[ANU AUTH] configuredPresent=${Boolean(configuredKey)}`
     );
+
     console.log(
-        `[ANU AUTH] id=${requestId} configuredLength=${configuredKey.length} suppliedLength=${suppliedKey.length}`
+        `[ANU AUTH] suppliedPresent=${Boolean(suppliedKey)}`
+    );
+
+    console.log(
+        `[ANU AUTH] configuredLength=${configuredKey.length} suppliedLength=${suppliedKey.length}`
     );
 
     if (
