@@ -68,8 +68,8 @@ let deleteDb = null;
 let deletedUsers = null;
 let gmailChangeGrants;
 let walletCredits;
-
 let walletDebits;
+let walletReservations;
 // ==========================================
 // SECURITY AND TIMING CONSTANTS
 // ==========================================
@@ -2816,6 +2816,7 @@ app.post("/api/app/profile/password/verify-otp", requireAppUser, async (req, res
 });
 // ==========================================
 // ANDROID WALLET BALANCE
+// ACTUAL + RESERVED + AVAILABLE
 // ==========================================
 
 app.get("/api/app/wallet", requireAppUser, async (req, res) => {
@@ -2831,19 +2832,42 @@ app.get("/api/app/wallet", requireAppUser, async (req, res) => {
             });
         }
 
-        const balancePaise =
-            Number.isSafeInteger(user.walletBalancePaise) &&
-                user.walletBalancePaise >= 0
-                ? user.walletBalancePaise
-                : 0;
+        const balancePaise = Math.max(
+            0,
+            Number(user.walletBalancePaise || 0)
+        );
+
+        const reservedBalancePaise = Math.max(
+            0,
+            Number(user.walletReservedPaise || 0)
+        );
+
+        const availableBalancePaise = Math.max(
+            0,
+            balancePaise - reservedBalancePaise
+        );
 
         return res.json({
             success: true,
             currency: "INR",
             currencySymbol: "₹",
+
+            // Actual money in wallet
             walletBalancePaise: balancePaise,
             walletBalance: balancePaise / 100,
-            formattedBalance: `₹${(balancePaise / 100).toFixed(2)}`
+            formattedBalance: `₹${(balancePaise / 100).toFixed(2)}`,
+
+            // Money held for pending applications
+            reservedBalancePaise,
+            reservedBalance: reservedBalancePaise / 100,
+            formattedReservedBalance:
+                `₹${(reservedBalancePaise / 100).toFixed(2)}`,
+
+            // Money available for new spending
+            availableBalancePaise,
+            availableBalance: availableBalancePaise / 100,
+            formattedAvailableBalance:
+                `₹${(availableBalancePaise / 100).toFixed(2)}`
         });
 
     } catch (error) {
@@ -2902,7 +2926,519 @@ function verifyPanWalletSecret(suppliedSecret) {
         crypto.timingSafeEqual(expectedBuffer, suppliedBuffer)
     );
 }
+// ==========================================
+// WALLET RESERVATION SYSTEM
+// Aadhaar Number Update - ₹100
+// ==========================================
 
+const AADHAAR_NUMBER_UPDATE_FEE_PAISE = 10000;
+
+function getWalletUserId(userId) {
+    if (!ObjectId.isValid(String(userId || ""))) {
+        return null;
+    }
+
+    return new ObjectId(String(userId));
+}
+
+function validAadhaarUpdateTransactionId(transactionId) {
+    return /^AADHAAR_NUMBER_UPDATE_[a-zA-Z0-9_-]{5,110}$/
+        .test(String(transactionId || ""));
+}
+
+function walletInternalAuth(req, res) {
+    if (!verifyPanWalletSecret(req.get("x-wallet-secret"))) {
+        res.status(401).json({
+            success: false,
+            message: "Unauthorized wallet request."
+        });
+
+        return false;
+    }
+
+    return true;
+}
+
+
+// ==========================================
+// RESERVE ₹100
+// Does NOT deduct actual wallet balance
+// ==========================================
+
+app.post("/api/internal/wallet/reserve", async (req, res) => {
+    if (!walletInternalAuth(req, res)) return;
+
+    const userId = getWalletUserId(req.body.userId);
+    const transactionId = String(
+        req.body.transactionId || ""
+    ).trim();
+
+    if (!userId || !validAadhaarUpdateTransactionId(transactionId)) {
+        return res.status(400).json({
+            success: false,
+            message: "Invalid reservation details."
+        });
+    }
+
+    const session = client.startSession();
+
+    try {
+        let outcome;
+
+        await session.withTransaction(async () => {
+            const existing = await walletReservations.findOne(
+                { transactionId },
+                { session }
+            );
+
+            if (existing) {
+                if (
+                    String(existing.userId) !== String(userId) ||
+                    existing.amountPaise !== AADHAAR_NUMBER_UPDATE_FEE_PAISE
+                ) {
+                    throw new Error("RESERVATION_CONFLICT");
+                }
+
+                if (existing.status === "RESERVED") {
+                    outcome = {
+                        alreadyReserved: true,
+                        status: "RESERVED"
+                    };
+                    return;
+                }
+
+                if (existing.status === "DEBITED") {
+                    outcome = {
+                        alreadyReserved: true,
+                        status: "DEBITED"
+                    };
+                    return;
+                }
+
+                throw new Error("RESERVATION_ALREADY_RELEASED");
+            }
+
+            const reserveResult = await users.updateOne(
+                {
+                    _id: userId,
+
+                    $expr: {
+                        $gte: [
+                            {
+                                $subtract: [
+                                    {
+                                        $ifNull: [
+                                            "$walletBalancePaise",
+                                            0
+                                        ]
+                                    },
+                                    {
+                                        $ifNull: [
+                                            "$walletReservedPaise",
+                                            0
+                                        ]
+                                    }
+                                ]
+                            },
+                            AADHAAR_NUMBER_UPDATE_FEE_PAISE
+                        ]
+                    }
+                },
+                {
+                    $inc: {
+                        walletReservedPaise:
+                            AADHAAR_NUMBER_UPDATE_FEE_PAISE
+                    },
+                    $set: {
+                        walletUpdatedAt: new Date()
+                    }
+                },
+                { session }
+            );
+
+            if (reserveResult.modifiedCount !== 1) {
+                const userExists = await users.findOne(
+                    { _id: userId },
+                    { session, projection: { _id: 1 } }
+                );
+
+                if (!userExists) {
+                    throw new Error("USER_NOT_FOUND");
+                }
+
+                throw new Error("INSUFFICIENT_AVAILABLE_BALANCE");
+            }
+
+            await walletReservations.insertOne(
+                {
+                    transactionId,
+                    userId,
+                    amountPaise: AADHAAR_NUMBER_UPDATE_FEE_PAISE,
+                    description: "Aadhaar Number Update",
+                    status: "RESERVED",
+                    createdAt: new Date(),
+                    updatedAt: new Date()
+                },
+                { session }
+            );
+
+            outcome = {
+                alreadyReserved: false,
+                status: "RESERVED"
+            };
+
+        }, {
+            readConcern: { level: "snapshot" },
+            writeConcern: { w: "majority" }
+        });
+
+        return res.json({
+            success: true,
+            transactionId,
+            amountPaise: AADHAAR_NUMBER_UPDATE_FEE_PAISE,
+            status: outcome.status,
+            alreadyReserved: outcome.alreadyReserved,
+            message: outcome.status === "DEBITED"
+                ? "This reservation was already debited."
+                : "₹100 reserved successfully. Actual wallet balance unchanged."
+        });
+
+    } catch (error) {
+        console.error("WALLET RESERVE ERROR:", error);
+
+        if (error.message === "INSUFFICIENT_AVAILABLE_BALANCE") {
+            return res.status(402).json({
+                success: false,
+                message: "Insufficient available wallet balance."
+            });
+        }
+
+        if (error.message === "USER_NOT_FOUND") {
+            return res.status(404).json({
+                success: false,
+                message: "User account not found."
+            });
+        }
+
+        if (
+            error.message === "RESERVATION_CONFLICT" ||
+            error.message === "RESERVATION_ALREADY_RELEASED"
+        ) {
+            return res.status(409).json({
+                success: false,
+                message: error.message
+            });
+        }
+
+        return res.status(500).json({
+            success: false,
+            message: "Wallet reservation failed."
+        });
+
+    } finally {
+        await session.endSession();
+    }
+});
+
+
+// ==========================================
+// CAPTURE RESERVED ₹100
+// Actual debit happens here
+// ==========================================
+
+app.post("/api/internal/wallet/capture", async (req, res) => {
+    if (!walletInternalAuth(req, res)) return;
+
+    const userId = getWalletUserId(req.body.userId);
+    const transactionId = String(
+        req.body.transactionId || ""
+    ).trim();
+
+    if (!userId || !validAadhaarUpdateTransactionId(transactionId)) {
+        return res.status(400).json({
+            success: false,
+            message: "Invalid capture details."
+        });
+    }
+
+    const session = client.startSession();
+
+    try {
+        let outcome;
+
+        await session.withTransaction(async () => {
+            const reservation = await walletReservations.findOne(
+                { transactionId },
+                { session }
+            );
+
+            if (
+                !reservation ||
+                String(reservation.userId) !== String(userId)
+            ) {
+                throw new Error("RESERVATION_NOT_FOUND");
+            }
+
+            if (
+                reservation.amountPaise !==
+                AADHAAR_NUMBER_UPDATE_FEE_PAISE
+            ) {
+                throw new Error("RESERVATION_AMOUNT_INVALID");
+            }
+
+            if (reservation.status === "DEBITED") {
+                outcome = {
+                    alreadyDebited: true
+                };
+                return;
+            }
+
+            if (reservation.status !== "RESERVED") {
+                throw new Error("RESERVATION_NOT_ACTIVE");
+            }
+
+            const debitResult = await users.updateOne(
+                {
+                    _id: userId,
+                    walletBalancePaise: {
+                        $gte: AADHAAR_NUMBER_UPDATE_FEE_PAISE
+                    },
+                    walletReservedPaise: {
+                        $gte: AADHAAR_NUMBER_UPDATE_FEE_PAISE
+                    }
+                },
+                {
+                    $inc: {
+                        walletBalancePaise:
+                            -AADHAAR_NUMBER_UPDATE_FEE_PAISE,
+
+                        walletReservedPaise:
+                            -AADHAAR_NUMBER_UPDATE_FEE_PAISE
+                    },
+                    $set: {
+                        walletUpdatedAt: new Date()
+                    }
+                },
+                { session }
+            );
+
+            if (debitResult.modifiedCount !== 1) {
+                throw new Error("WALLET_CAPTURE_FAILED");
+            }
+
+            await walletDebits.insertOne(
+                {
+                    transactionId,
+                    userId,
+                    amountPaise: AADHAAR_NUMBER_UPDATE_FEE_PAISE,
+                    description: "Aadhaar Number Update",
+                    type: "DEBIT",
+                    createdAt: new Date()
+                },
+                { session }
+            );
+
+            await walletReservations.updateOne(
+                {
+                    _id: reservation._id,
+                    status: "RESERVED"
+                },
+                {
+                    $set: {
+                        status: "DEBITED",
+                        debitedAt: new Date(),
+                        updatedAt: new Date()
+                    }
+                },
+                { session }
+            );
+
+            outcome = {
+                alreadyDebited: false
+            };
+
+        }, {
+            readConcern: { level: "snapshot" },
+            writeConcern: { w: "majority" }
+        });
+
+        return res.json({
+            success: true,
+            transactionId,
+            amountPaise: AADHAAR_NUMBER_UPDATE_FEE_PAISE,
+            alreadyDebited: outcome.alreadyDebited,
+            message: outcome.alreadyDebited
+                ? "This reservation was already debited."
+                : "Reserved ₹100 debited successfully."
+        });
+
+    } catch (error) {
+        console.error("WALLET CAPTURE ERROR:", error);
+
+        if (error.message === "RESERVATION_NOT_FOUND") {
+            return res.status(404).json({
+                success: false,
+                message: "Wallet reservation not found."
+            });
+        }
+
+        if (
+            error.message === "RESERVATION_NOT_ACTIVE" ||
+            error.message === "RESERVATION_AMOUNT_INVALID"
+        ) {
+            return res.status(409).json({
+                success: false,
+                message: error.message
+            });
+        }
+
+        return res.status(500).json({
+            success: false,
+            message: "Reserved wallet debit failed."
+        });
+
+    } finally {
+        await session.endSession();
+    }
+});
+
+
+// ==========================================
+// RELEASE RESERVED ₹100
+// Actual wallet balance does not change
+// ==========================================
+
+app.post("/api/internal/wallet/release", async (req, res) => {
+    if (!walletInternalAuth(req, res)) return;
+
+    const userId = getWalletUserId(req.body.userId);
+    const transactionId = String(
+        req.body.transactionId || ""
+    ).trim();
+
+    if (!userId || !validAadhaarUpdateTransactionId(transactionId)) {
+        return res.status(400).json({
+            success: false,
+            message: "Invalid release details."
+        });
+    }
+
+    const session = client.startSession();
+
+    try {
+        let outcome;
+
+        await session.withTransaction(async () => {
+            const reservation = await walletReservations.findOne(
+                { transactionId },
+                { session }
+            );
+
+            if (
+                !reservation ||
+                String(reservation.userId) !== String(userId)
+            ) {
+                throw new Error("RESERVATION_NOT_FOUND");
+            }
+
+            if (reservation.status === "RELEASED") {
+                outcome = {
+                    alreadyReleased: true
+                };
+                return;
+            }
+
+            if (reservation.status === "DEBITED") {
+                throw new Error("ALREADY_DEBITED");
+            }
+
+            if (reservation.status !== "RESERVED") {
+                throw new Error("RESERVATION_NOT_ACTIVE");
+            }
+
+            const releaseResult = await users.updateOne(
+                {
+                    _id: userId,
+                    walletReservedPaise: {
+                        $gte: AADHAAR_NUMBER_UPDATE_FEE_PAISE
+                    }
+                },
+                {
+                    $inc: {
+                        walletReservedPaise:
+                            -AADHAAR_NUMBER_UPDATE_FEE_PAISE
+                    },
+                    $set: {
+                        walletUpdatedAt: new Date()
+                    }
+                },
+                { session }
+            );
+
+            if (releaseResult.modifiedCount !== 1) {
+                throw new Error("WALLET_RELEASE_FAILED");
+            }
+
+            await walletReservations.updateOne(
+                {
+                    _id: reservation._id,
+                    status: "RESERVED"
+                },
+                {
+                    $set: {
+                        status: "RELEASED",
+                        releasedAt: new Date(),
+                        updatedAt: new Date()
+                    }
+                },
+                { session }
+            );
+
+            outcome = {
+                alreadyReleased: false
+            };
+
+        }, {
+            readConcern: { level: "snapshot" },
+            writeConcern: { w: "majority" }
+        });
+
+        return res.json({
+            success: true,
+            transactionId,
+            amountPaise: AADHAAR_NUMBER_UPDATE_FEE_PAISE,
+            alreadyReleased: outcome.alreadyReleased,
+            message: outcome.alreadyReleased
+                ? "Reservation was already released."
+                : "Reserved ₹100 released successfully."
+        });
+
+    } catch (error) {
+        console.error("WALLET RELEASE ERROR:", error);
+
+        if (error.message === "RESERVATION_NOT_FOUND") {
+            return res.status(404).json({
+                success: false,
+                message: "Wallet reservation not found."
+            });
+        }
+
+        if (error.message === "ALREADY_DEBITED") {
+            return res.status(409).json({
+                success: false,
+                message: "This amount has already been debited."
+            });
+        }
+
+        return res.status(500).json({
+            success: false,
+            message: "Wallet reservation release failed."
+        });
+
+    } finally {
+        await session.endSession();
+    }
+});
 app.post("/api/internal/wallet/debit", async (req, res) => {
 
     if (!verifyPanWalletSecret(req.headers["x-wallet-secret"])) {
@@ -2946,7 +3482,7 @@ app.post("/api/internal/wallet/debit", async (req, res) => {
         amountPaise = 16000;
         description = "New PAN Card";
 
-    // FAMILY AADHAAR: ₹100
+        // FAMILY AADHAAR: ₹100
     } else if (
         /^FAMILY_AADHAAR_[a-zA-Z0-9_-]{5,110}$/.test(transactionId)
     ) {
@@ -2954,7 +3490,7 @@ app.post("/api/internal/wallet/debit", async (req, res) => {
         amountPaise = 10000;
         description = "Family Aadhaar";
 
-    // AADHAAR ADDRESS UPDATE: ₹100
+        // AADHAAR ADDRESS UPDATE: ₹100
     } else if (/^AADHAAR_[a-zA-Z0-9_-]{5,110}$/.test(transactionId)) {
 
         amountPaise = 10000;
@@ -3007,8 +3543,27 @@ app.post("/api/internal/wallet/debit", async (req, res) => {
             const debitResult = await users.updateOne(
                 {
                     _id: parsedUserId,
-                    walletBalancePaise: {
-                        $gte: amountPaise
+
+                    $expr: {
+                        $gte: [
+                            {
+                                $subtract: [
+                                    {
+                                        $ifNull: [
+                                            "$walletBalancePaise",
+                                            0
+                                        ]
+                                    },
+                                    {
+                                        $ifNull: [
+                                            "$walletReservedPaise",
+                                            0
+                                        ]
+                                    }
+                                ]
+                            },
+                            amountPaise
+                        ]
                     }
                 },
                 {
@@ -3363,7 +3918,24 @@ async function startServer() {
         // WALLET CREDIT LEDGER
 
         walletDebits = db.collection("wallet_debits");
+        walletReservations = db.collection("wallet_reservations");
 
+        await walletReservations.createIndex(
+            { transactionId: 1 },
+            {
+                unique: true,
+                name: "unique_wallet_reservation_transaction"
+            }
+        );
+
+        await walletReservations.createIndex(
+            { userId: 1, status: 1 },
+            {
+                name: "wallet_reservation_user_status"
+            }
+        );
+
+        console.log("Wallet Reservation System: ENABLED");
         await walletCredits.createIndex(
             { transactionId: 1 },
             {
