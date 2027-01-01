@@ -1999,6 +1999,7 @@ app.get(
 // INTERNAL SESSION VERIFICATION
 // AADHAAR NUMBER UPDATE SERVER
 // ==========================================
+
 function requireAadhaarNumberUpdateAuthKey(req, res, next) {
 
     const requestId = crypto.randomUUID();
@@ -2011,9 +2012,11 @@ function requireAadhaarNumberUpdateAuthKey(req, res, next) {
         req.get("x-internal-key") || ""
     ).trim();
 
-    console.log(
-        `[ANU AUTH] id=${requestId} stage=START`
-    );
+    console.log("======================================");
+    console.log("[ANU AUTH] INTERNAL REQUEST RECEIVED");
+    console.log(`[ANU AUTH] id=${requestId}`);
+    console.log(`[ANU AUTH] method=${req.method}`);
+    console.log(`[ANU AUTH] path=${req.originalUrl}`);
 
     console.log(
         `[ANU AUTH] configuredPresent=${Boolean(configuredKey)}`
@@ -2024,13 +2027,20 @@ function requireAadhaarNumberUpdateAuthKey(req, res, next) {
     );
 
     console.log(
-        `[ANU AUTH] configuredLength=${configuredKey.length} suppliedLength=${suppliedKey.length}`
+        `[ANU AUTH] configuredLength=${configuredKey.length}`
     );
+
+    console.log(
+        `[ANU AUTH] suppliedLength=${suppliedKey.length}`
+    );
+
+    // STEP 1: KEY PRESENCE AND LENGTH CHECK
 
     if (
         configuredKey.length < 32 ||
         suppliedKey.length !== configuredKey.length
     ) {
+
         console.error(
             `[ANU AUTH] id=${requestId} result=REJECTED reason=KEY_LENGTH_OR_MISSING`
         );
@@ -2041,14 +2051,17 @@ function requireAadhaarNumberUpdateAuthKey(req, res, next) {
         });
     }
 
-    const expected = Buffer.from(configuredKey);
-    const supplied = Buffer.from(suppliedKey);
+    // STEP 2: TIMING SAFE KEY COMPARISON
+
+    const expected = Buffer.from(configuredKey, "utf8");
+    const supplied = Buffer.from(suppliedKey, "utf8");
 
     const matched =
         expected.length === supplied.length &&
         crypto.timingSafeEqual(expected, supplied);
 
     if (!matched) {
+
         console.error(
             `[ANU AUTH] id=${requestId} result=REJECTED reason=KEY_MISMATCH`
         );
@@ -2059,12 +2072,21 @@ function requireAadhaarNumberUpdateAuthKey(req, res, next) {
         });
     }
 
+    // STEP 3: SUCCESS
+
     console.log(
         `[ANU AUTH] id=${requestId} result=KEY_MATCHED`
     );
 
+    console.log(
+        `[ANU AUTH] id=${requestId} result=ACCESS_GRANTED`
+    );
+
+    console.log("======================================");
+
     next();
 }
+
 app.get(
     "/api/internal/aadhaar-number-update/verify-session",
 
